@@ -4,7 +4,7 @@
 
 如果你希望在 Claude Desktop（Work / Code 模式）中全程使用英文界面与英文工作流，同时又能以接近原生的排版实时阅读中文译文，这个项目提供了一整套开箱即用的本地解决方案，并附带推荐的 `CLAUDE.md` 语言规则模板与 Linux / macOS / Windows 输入端翻译搭配指南。
 
-[English README](README.en.md) · [CLAUDE.md 英文工作流模板](docs/claude-md-template.md) · [多系统输入翻译建议](docs/input-translation-guide.md) · [上架官方插件市场指南](docs/marketplace-submission.md)
+[English README](README.en.md) · [AGENTS.md / Skills / MCP 接入指南](docs/sync-agents-skills-mcp.md) · [CLAUDE.md 英文工作流模板](docs/claude-md-template.md) · [多系统输入翻译建议](docs/input-translation-guide.md) · [上架官方插件市场指南](docs/marketplace-submission.md)
 
 ---
 
@@ -42,14 +42,17 @@ cage-live-translator/
 │   ├── server.py                   # 纯标准库 MCP 后端 + 常驻流式监听 + 三协议流式翻译
 │   └── view/                       # 沙箱浮窗前端（HTML / CSS / JS）
 ├── docs/
+│   ├── sync-agents-skills-mcp.md   # 宿主机 AGENTS.md、Skills 与 MCP 统一接入 Cage 指南
 │   ├── claude-md-template.md       # 英文对话 + 中文 Git 提交的 CLAUDE.md 规则模板
 │   ├── input-translation-guide.md  # Linux / macOS / Windows 中文输入转英文推荐方案
 │   └── marketplace-submission.md   # 上架 Lee-xeo/cage-plugins 插件市场的完整步骤清单
 ├── scripts/
+│   ├── cage-sync/                  # 宿主机 AGENTS.md 与 Skills 单向同步工具（含备份/防冲突/回滚）
 │   ├── install-local.sh            # 一键安装到本机 ~/.claude-cage/plugins/live-translator
 │   └── validate_marketplace.py     # 本地合规自检（复刻官方 build.py 校验规则）
 └── tests/
-    └── test_translator.py          # 单元测试（Markdown 1:1 保真、卡片、三协议流式、合规校验）
+    ├── test_translator.py          # 翻译插件单元测试（Markdown 1:1、卡片、三协议流式）
+    └── test_cage_sync.py           # 单向同步工具单元测试（备份/防冲突/软链/凭据拦截/回滚）
 ```
 
 ---
@@ -86,10 +89,11 @@ cd cage-live-translator
 
 ## 配套工作流推荐
 
-这套插件解决的是**“输出端实时看懂英文”**；搭配下面两份文档，即可形成完整的「英文对话环境 + 中文自然使用」闭环：
+这套插件解决的是**“输出端实时看懂英文”**；搭配下面三份文档与工具，即可在 Cage 中完整复用本机全套 AI 开发资产并形成「英文对话环境 + 中文自然使用」闭环：
 
-1. **规则配置（英文交流 + 中文 Git 提交）**：详见 [docs/claude-md-template.md](docs/claude-md-template.md)
-2. **输入端（打中文实时上屏英文）**：详见 [docs/input-translation-guide.md](docs/input-translation-guide.md)，覆盖 Linux（Fcitx5 + ShadowBar 双分组 + Vulkan GPU 加速）、macOS 与 Windows 推荐工具。
+1. **宿主机 `AGENTS.md` + `Skills` + `MCP` 统一接入**：详见 [docs/sync-agents-skills-mcp.md](docs/sync-agents-skills-mcp.md)，附带开箱即用的单向同步脚本 [`scripts/cage-sync/`](scripts/cage-sync/)（保留宿主机为唯一维护源，支持备份、防冲突、凭据拦截与失败回滚）；
+2. **英文交流 + 中文 Git 规则模板**：详见 [docs/claude-md-template.md](docs/claude-md-template.md)；
+3. **输入端（打中文实时上屏英文）**：详见 [docs/input-translation-guide.md](docs/input-translation-guide.md)，覆盖 Linux（Fcitx5 + ShadowBar 双分组 + Vulkan GPU 加速）、macOS 与 Windows 推荐方案。
 
 ---
 

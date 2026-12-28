@@ -4,7 +4,7 @@ A zero-OCR, 1:1 Markdown live bilingual translation plugin for [Claude-Cage](htt
 
 It watches active coding session `.jsonl` transcripts through a persistent stream and renders live translated Markdown previews inside a resizable floating panel—keeping code blocks, links, numbered lists, tables, reasoning blocks, interactive option cards (`wrap_up`), and image text intact.
 
-[中文文档](README.md) · [CLAUDE.md Template](docs/claude-md-template.md) · [Cross-Platform Input Translation Guide](docs/input-translation-guide.md) · [Marketplace Submission Guide](docs/marketplace-submission.md)
+[中文文档](README.md) · [AGENTS.md / Skills / MCP Sync Guide](docs/sync-agents-skills-mcp.md) · [CLAUDE.md Template](docs/claude-md-template.md) · [Cross-Platform Input Translation Guide](docs/input-translation-guide.md) · [Marketplace Submission Guide](docs/marketplace-submission.md)
 
 ## Highlights
 

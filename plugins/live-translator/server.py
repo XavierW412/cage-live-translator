@@ -685,7 +685,8 @@ class TranslatorState:
         self.wake_translate = threading.Event()
         self.stop_event = threading.Event()
 
-        self._start_companion_http()
+        if env_bool("LIVE_TRANS_COMPANION", False):
+            self._start_companion_http()
         self.watch_thread = threading.Thread(target=self._watch_loop, daemon=True)
         self.watch_thread.start()
 
