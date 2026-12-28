@@ -1281,6 +1281,14 @@ class TranslatorState:
                     buf.append(delta)
                     on_delta("".join(buf))
             return "".join(buf).strip()
+        except ConnectionRefusedError as exc:
+            raise RuntimeError(
+                f"本地翻译服务（{LOCAL_HOST}:{LOCAL_PORT}）未启动，请先启动本地模型服务或在设置中切换云端协议"
+            ) from exc
+        except TimeoutError as exc:
+            raise RuntimeError(f"本地翻译服务（{LOCAL_HOST}:{LOCAL_PORT}）响应超时") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(f"本地翻译服务（{LOCAL_HOST}:{LOCAL_PORT}）连接失败：{exc}") from exc
         finally:
             conn.close()
 

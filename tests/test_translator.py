@@ -6,6 +6,7 @@ import collections
 import http.server
 import json
 import pathlib
+import socket
 import sys
 import threading
 import unittest
@@ -154,6 +155,24 @@ class LiveTranslatorTests(unittest.TestCase):
             server.urllib.request.urlopen = orig_urlopen
             srv.shutdown()
             srv.server_close()
+
+    def test_local_connection_refused_message(self) -> None:
+        # 分配一个临时空闲端口并立即关闭，模拟本地 Hy-MT2 服务未启动
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            unused_port = sock.getsockname()[1]
+
+        orig_port = server.LOCAL_PORT
+        try:
+            server.LOCAL_PORT = unused_port
+            st = make_isolated_state("local")
+            with self.assertRaises(RuntimeError) as ctx:
+                st._stream_chunk_local("Hello", lambda _p: None)
+            msg = str(ctx.exception)
+            self.assertIn(f"127.0.0.1:{unused_port}", msg)
+            self.assertIn("未启动", msg)
+        finally:
+            server.LOCAL_PORT = orig_port
 
 
 if __name__ == "__main__":

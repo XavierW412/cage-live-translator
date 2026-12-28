@@ -37,12 +37,24 @@ QT_IM_MODULES=wayland;fcitx
 FCITX_ADDON_DIRS=/home/<你的用户名>/.local/lib/fcitx5:/usr/lib/x86_64-linux-gnu/fcitx5
 ```
 
-#### 3. 本地离线模型提速（强烈推荐开启 Vulkan GPU）
+#### 3. 本地离线模型提速与登录自启（强烈推荐开启 Vulkan GPU）
 
 如果使用本地 `Hy-MT2-1.8B-2Bit.gguf` + `llama-server`（监听 `127.0.0.1:18765`，**输入端与本插件可共用同一个本地引擎**）：
 - 先运行 `llama-server --list-devices` 检查可用 Vulkan GPU；
 - 将 `-ngl 0` 改为 **`-ngl 99`**，可把单句翻译耗时从纯 CPU 的 ~1.3s 降至 **0.2s–0.4s**，同时大幅降低主内存占用；
-- 将 ShadowBar 的 `debounce_ms` 调至 `260` 左右，打字体验更跟手。
+- 将 ShadowBar 的 `debounce_ms` 调至 `260` 左右，打字体验更跟手；
+- 若通过 systemd 用户服务托管 `llama-server`，务必在 `~/.config/systemd/user/cage-translation.service` 中加入 `Restart=on-failure` 与 `[Install]` 段，避免重启电脑后 `127.0.0.1:18765` 未自启导致翻译连接被拒：
+
+```ini
+[Service]
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+保存后执行 `systemctl --user daemon-reload && systemctl --user enable --now cage-translation.service` 即可随登录自动拉起。
 
 ---
 
