@@ -1,0 +1,160 @@
+"""Unit tests for live-translator Markdown 1:1 preservation, wrap_up cards, and 3-protocol SSE."""
+
+from __future__ import annotations
+
+import collections
+import http.server
+import json
+import pathlib
+import sys
+import threading
+import unittest
+
+PLUGIN_DIR = pathlib.Path(__file__).resolve().parents[1] / "plugins/live-translator"
+sys.path.insert(0, str(PLUGIN_DIR))
+import server  # noqa: E402
+
+
+def make_isolated_state(engine: str = "local") -> server.TranslatorState:
+    st = server.TranslatorState.__new__(server.TranslatorState)
+    st.lock = threading.Lock()
+    st.engine = engine
+    st.api_base = ""
+    st.api_model = "test-model"
+    st.api_key = ""
+    st.target_label, st.target_en = "简体中文", "Simplified Chinese"
+    st.translate_user = False
+    st.show_thinking = True
+    st.show_tools = True
+    st.translate_images = True
+    st.paused = False
+    st.messages = []
+    st.msg_index = {}
+    st.cache = collections.OrderedDict()
+    st.engine_ready = True
+    st.generation = 1
+    st.state_version = 0
+    st.sse_clients = []
+    st.stop_event = threading.Event()
+    st.wake_translate = threading.Event()
+    return st
+
+
+class LiveTranslatorTests(unittest.TestCase):
+    def test_markdown_block_splitting(self) -> None:
+        md = (
+            "## Summary\n\n"
+            "3. **First item.** Body text.\n"
+            "4. **Second item.** More text.\n\n"
+            "| Name | Status |\n"
+            "| --- | --- |\n"
+            "| DB | Ready |\n\n"
+            "```python\n"
+            "print(1)\n"
+            "```\n\n"
+            "- **Side A:** check `mvn test`."
+        )
+        blocks = server.split_markdown_blocks(md)
+        kinds = [k for k, _ in blocks if k != "blank"]
+        self.assertEqual(kinds, ["line_struct", "line_struct", "line_struct", "table", "code", "line_struct"])
+
+    def test_inline_link_and_code_protection(self) -> None:
+        src = "Review [CallbackSender](src/main/CallbackSender.java) and [refactor guides](docs/guide.md) with `mvn test`."
+        prot, saved = server.protect_inline_tokens(src)
+        # 标识符链接整段保护，自然语言链接仅保护路径
+        self.assertIn("[refactor guides](", prot)
+        self.assertNotIn("src/main/CallbackSender.java", prot)
+        self.assertNotIn("docs/guide.md", prot)
+        self.assertNotIn("`mvn test`", prot)
+        restored = server.restore_inline_tokens(prot.replace("refactor guides", "重构指南"), saved)
+        self.assertIn("[CallbackSender](src/main/CallbackSender.java)", restored)
+        self.assertIn("[重构指南](docs/guide.md)", restored)
+        self.assertIn("`mvn test`", restored)
+
+    def test_structured_line_preserves_numbering_and_bold(self) -> None:
+        st = make_isolated_state("openai")
+        st._translate_one_segment = lambda txt, _cb: f"ZH({txt})"  # type: ignore[method-assign]
+        out1 = st._translate_structured_line("4. **Slow receiver.** Delays callbacks.", lambda _p: None)
+        self.assertTrue(out1.startswith("4. **ZH(Slow receiver.)**"))
+        out2 = st._translate_structured_line("- **Your side:** check alerts.", lambda _p: None)
+        self.assertTrue(out2.startswith("- **ZH(Your side:)**"))
+        out3 = st._translate_structured_line("**What I'd do first**", lambda _p: None)
+        self.assertEqual(out3, "**ZH(What I'd do first)**")
+
+    def test_wrap_up_tool_formatting(self) -> None:
+        kind, title, _body, want_tr, structured = server.format_tool_use(
+            "mcp__ccd_turn__wrap_up",
+            {
+                "recap": "Reviewed both repos.",
+                "ask": "Which part next?",
+                "actions": [
+                    {"label": "Plan fixes", "description": "Draft plan", "recommended": True},
+                    {"label": "Write tests", "description": "Add edge cases"},
+                ],
+            },
+        )
+        self.assertEqual(kind, "wrap_up")
+        self.assertTrue(want_tr)
+        assert structured is not None
+        self.assertEqual([a["letter"] for a in structured["actions"]], ["A", "B"])
+        self.assertTrue(structured["actions"][0]["recommended"])
+
+    def test_openai_and_anthropic_sse_protocols(self) -> None:
+        class MockHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = json.loads(self.rfile.read(length).decode())
+                if self.path == "/v1/chat/completions":
+                    assert self.headers.get("Authorization") == "Bearer k-openai"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for tok in ["你好", " OpenAI"]:
+                        self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': tok}}]})}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                elif self.path == "/v1/messages":
+                    assert self.headers.get("x-api-key") == "k-anth"
+                    assert self.headers.get("anthropic-version") == "2023-06-01"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for tok in ["你好", " Anthropic"]:
+                        ev = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": tok}}
+                        self.wfile.write(f"event: content_block_delta\ndata: {json.dumps(ev)}\n\n".encode())
+                    self.wfile.write(b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), MockHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        orig_urlopen = server.urllib.request.urlopen
+        try:
+            opener = server.urllib.request.build_opener(server.urllib.request.ProxyHandler({}))
+            server.urllib.request.urlopen = opener.open  # type: ignore[assignment]
+
+            st = make_isolated_state("openai")
+            st.api_base = f"http://127.0.0.1:{port}/v1"
+            st.api_key = "k-openai"
+            chunks_o: list[str] = []
+            self.assertEqual(st._stream_chunk_openai("Hello", chunks_o.append), "你好 OpenAI")
+            self.assertEqual(len(chunks_o), 2)
+
+            st.engine = "anthropic"
+            st.api_base = f"http://127.0.0.1:{port}"
+            st.api_key = "k-anth"
+            chunks_a: list[str] = []
+            self.assertEqual(st._stream_chunk_anthropic("Hello", chunks_a.append), "你好 Anthropic")
+            self.assertEqual(len(chunks_a), 2)
+        finally:
+            server.urllib.request.urlopen = orig_urlopen
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
