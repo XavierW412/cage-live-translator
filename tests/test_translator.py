@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import http.server
 import json
@@ -31,7 +32,13 @@ def make_isolated_state(engine: str = "local") -> server.TranslatorState:
     st.paused = False
     st.messages = []
     st.msg_index = {}
+    st.active_plan_id = ""
     st.cache = collections.OrderedDict()
+    st.selected_session_id = ""
+    st.sessions = []
+    st.active_session = None
+    st.last_error = ""
+    st.companion_url = ""
     st.engine_ready = True
     st.generation = 1
     st.state_version = 0
@@ -173,6 +180,150 @@ class LiveTranslatorTests(unittest.TestCase):
             self.assertIn("未启动", msg)
         finally:
             server.LOCAL_PORT = orig_port
+
+    def test_narration_thinking_treated_as_text(self) -> None:
+        st = make_isolated_state("local")
+        st.show_thinking = False
+        st.show_tools = False
+        sig_narration = base64.b64encode(b"\x08\x04\x12\x10\n\x0bnarration\x00\x01").decode("ascii")
+
+        # 1. 带 thinkingDisplay='updates' 的播报应作为正文展示
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "thinkingDisplay": "updates",
+            "timestamp": "2026-12-28T11:16:00Z",
+            "message": {
+                "id": "msg_1",
+                "content": [{"type": "thinking", "thinking": "Your Figma account is on Starter."}],
+            },
+        })
+        # 2. signature 含 narration 标记的播报也作为正文展示
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:17:00Z",
+            "message": {
+                "id": "msg_2",
+                "content": [{"type": "thinking", "thinking": "Next I'll build tokens.", "signature": sig_narration}],
+            },
+        })
+        # 3. 普通内部思考仍受 show_thinking 控制
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:18:00Z",
+            "message": {
+                "id": "msg_3",
+                "content": [{"type": "thinking", "thinking": "Internal chain of thought."}],
+            },
+        })
+
+        state = st.get_state()
+        visible_kinds = [(m["kind"], m["source"]) for m in state["messages"]]
+        self.assertEqual(
+            visible_kinds,
+            [
+                ("text", "Your Figma account is on Starter."),
+                ("text", "Next I'll build tokens."),
+            ],
+        )
+
+    def test_update_plan_full_delta_and_translation(self) -> None:
+        st = make_isolated_state("local")
+        st.show_tools = False
+        st._translate_one_segment = lambda txt, _cb: f"ZH({txt})"  # type: ignore[method-assign]
+
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:15:15Z",
+            "message": {
+                "id": "msg_p1",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu_plan_1",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": {
+                        "intro": "I'll draft the prototype.",
+                        "items": [
+                            {"content": "Step one", "status": "in_progress"},
+                            {"content": "Step two", "status": "pending"},
+                            {"content": "Step three", "status": "pending"},
+                            {"content": "Step four", "status": "pending"},
+                        ],
+                    },
+                }],
+            },
+        })
+
+        # 即使关闭工具显示，任务队列卡片仍应可见
+        vis = st.get_state()["messages"]
+        self.assertEqual(len(vis), 1)
+        self.assertEqual(vis[0]["kind"], "plan")
+
+        # 翻译卡片
+        st._translate_plan(st.generation, vis[0]["id"], vis[0]["structured"])
+        # 增量 advance 与 done/start 推进，应原地同步状态且保留译文
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:16:00Z",
+            "message": {
+                "id": "msg_p2",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu_plan_2",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": {"advance": True},
+                }],
+            },
+        })
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:17:00Z",
+            "message": {
+                "id": "msg_p3",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu_plan_3",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": {"done": [2, 3], "start": 4},
+                }],
+            },
+        })
+
+        vis_after = st.get_state()["messages"]
+        self.assertEqual(len(vis_after), 1)
+        tr_st = vis_after[0]["structured_tr"]
+        self.assertEqual(tr_st["intro"], "ZH(I'll draft the prototype.)")
+        self.assertEqual(
+            [(it["content"], it["status"]) for it in tr_st["items"]],
+            [
+                ("ZH(Step one)", "completed"),
+                ("ZH(Step two)", "completed"),
+                ("ZH(Step three)", "completed"),
+                ("ZH(Step four)", "in_progress"),
+            ],
+        )
+
+    def test_wrap_up_line_field_and_trim_preserves_text(self) -> None:
+        kind, _title, _body, want_tr, structured = server.format_tool_use(
+            "mcp__ccd_turn__wrap_up",
+            {
+                "recap": "Done.",
+                "ask": "Next?",
+                "actions": [{"label": "Configure Git", "line": "Ask for name and email first."}],
+            },
+        )
+        self.assertEqual(kind, "wrap_up")
+        self.assertTrue(want_tr)
+        assert structured is not None
+        self.assertEqual(structured["actions"][0]["desc"], "Ask for name and email first.")
+
+        # 模拟大量普通 tool_use 超过 MAX_MESSAGES，正文与 plan 应被保留
+        st = make_isolated_state("local")
+        st._upsert_message_locked("a:keep:text", "assistant", "text", "Important reply.", "t0")
+        for i in range(server.MAX_MESSAGES + 15):
+            st._upsert_message_locked(f"t:bash:{i}", "assistant", "tool", f"cmd {i}", f"t{i}")
+        st._trim_messages_locked()
+        self.assertEqual(len(st.messages), server.MAX_MESSAGES)
+        self.assertIn("a:keep:text", st.msg_index)
 
 
 if __name__ == "__main__":

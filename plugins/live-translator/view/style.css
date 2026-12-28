@@ -336,6 +336,110 @@ html, body {
   gap: 8px;
 }
 
+/* 1:1 复刻 Claude Desktop 任务队列进度卡片 (mcp__ccd_turn__update_plan) */
+.plan-card {
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.plan-intro {
+  font-size: 13.5px;
+  color: var(--ink);
+  line-height: 1.6;
+}
+
+.plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.plan-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.plan-item.is-in_progress {
+  color: var(--strong);
+  font-weight: 500;
+}
+
+.plan-item.is-completed {
+  color: var(--muted);
+  opacity: 0.82;
+}
+
+.plan-item.is-completed .plan-text {
+  text-decoration: line-through;
+  text-decoration-color: var(--line-strong);
+}
+
+.plan-item.is-skipped {
+  color: var(--muted);
+  opacity: 0.65;
+}
+
+.plan-item.is-failed {
+  color: var(--danger);
+}
+
+.plan-icon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  margin-top: 3px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.plan-icon.is-in_progress {
+  border: 1.5px solid var(--strong);
+  background: transparent;
+}
+
+.plan-icon.is-pending {
+  border: 1.5px dashed var(--muted);
+  opacity: 0.72;
+}
+
+.plan-icon.is-completed {
+  border: 1.5px solid var(--success);
+  color: var(--success);
+}
+
+.plan-icon.is-skipped {
+  border: 1.5px solid var(--muted);
+  color: var(--muted);
+}
+
+.plan-icon.is-failed {
+  border: 1.5px solid var(--danger);
+  color: var(--danger);
+}
+
+.plan-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
 /* 1:1 复刻 Claude Desktop 底部 A/B/C 交互选项卡片 (mcp__ccd_turn__wrap_up) */
 .wrapup-card {
   border-radius: 12px;

@@ -33,7 +33,7 @@ BRIDGE_BIN = shutil.which("claude-cage") or shutil.which("cage") or "/usr/bin/cl
 LOCAL_HOST = "127.0.0.1"
 LOCAL_PORT = 18765
 LOCAL_MODEL = "hy-mt2"
-MAX_MESSAGES = 56
+MAX_MESSAGES = 120
 MAX_CACHE = 800
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parent
 VIEW_DIR = PLUGIN_DIR / "view"
@@ -93,18 +93,70 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-# 单条常驻流式监听脚本：在工作区内以 0.12s 轻量 stat 检测 .jsonl 增量并实时 push，零重复建连。
+# 单条常驻流式监听脚本：在工作区内以 0.12s 轻量 stat 检测 .jsonl 增量，按行过滤内部大块并实时 push。
 REMOTE_WATCHER_SCRIPT = r"""
-import json, pathlib, select, sys, time
+import collections, json, pathlib, select, sys, time
 
 home = pathlib.Path.home()
-max_tail = 420 * 1024
+max_reset_bytes = 16 * 1024 * 1024
+max_reset_lines = 160
 want_sid = ""
 active_path = ""
 active_offset = 0
 last_scan = 0.0
 last_sessions_sig = ""
 cached_sessions = []
+
+def extract_relevant_line(raw_line):
+    # 快速过滤非对话内部行（如几百 KB 的 api-request-blob / api-request-shape / attachment）
+    if b'"user"' not in raw_line and b'"assistant"' not in raw_line:
+        return None
+    try:
+        obj = json.loads(raw_line)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("type") not in ("user", "assistant"):
+        return None
+    if obj.get("isMeta") or obj.get("isSidechain"):
+        return None
+    # 对超长行做轻量瘦身：剔除宿主机不使用的顶层 toolUseResult 副本与工具返回里的巨型图片/长文本，保留用户直发图片与正文
+    if len(raw_line) > 16 * 1024:
+        trimmed = False
+        if "toolUseResult" in obj:
+            obj.pop("toolUseResult", None)
+            trimmed = True
+        msg = obj.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if obj.get("type") == "user" and isinstance(content, list):
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                    continue
+                rc = blk.get("content")
+                if isinstance(rc, str) and len(rc) > 1200:
+                    blk["content"] = rc[:1200] + "\n..."
+                    trimmed = True
+                elif isinstance(rc, list):
+                    new_rc = []
+                    for sub in rc:
+                        if not isinstance(sub, dict):
+                            continue
+                        if sub.get("type") == "image":
+                            new_rc.append({"type": "text", "text": "[工具返回图片]"})
+                            trimmed = True
+                        elif sub.get("type") == "text":
+                            st = sub.get("text")
+                            if isinstance(st, str) and len(st) > 1200:
+                                new_rc.append({"type": "text", "text": st[:1200] + "\n..."})
+                                trimmed = True
+                            else:
+                                new_rc.append(sub)
+                    if trimmed:
+                        blk["content"] = new_rc
+        if trimmed:
+            return json.dumps(obj, ensure_ascii=False) + "\n"
+    return raw_line.decode("utf-8", errors="replace")
 
 def scan_sessions():
     meta_by_cli = {}
@@ -228,32 +280,48 @@ while True:
     delta_text = ""
     if chosen["path"] != active_path or size < active_offset:
         reset = True
-        start = max(0, size - max_tail)
+        start = max(0, size - max_reset_bytes)
         try:
+            kept = collections.deque(maxlen=max_reset_lines)
             with p.open("rb") as f:
                 f.seek(start)
                 if start > 0:
                     f.readline()
-                actual_start = f.tell()
-                chunk = f.read(max_tail)
-            nl = chunk.rfind(b"\n")
-            if nl != -1:
-                delta_text = chunk[:nl + 1].decode("utf-8", errors="replace")
-                active_offset = actual_start + nl + 1
-            else:
-                active_offset = actual_start
+                while True:
+                    pos_before = f.tell()
+                    raw_line = f.readline()
+                    if not raw_line:
+                        active_offset = pos_before
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        active_offset = pos_before
+                        break
+                    active_offset = f.tell()
+                    rel = extract_relevant_line(raw_line)
+                    if rel:
+                        kept.append(rel)
+            delta_text = "".join(kept)
             active_path = chosen["path"]
         except OSError:
             continue
     elif size > active_offset:
         try:
+            collected = []
             with p.open("rb") as f:
                 f.seek(active_offset)
-                chunk = f.read(max_tail)
-            nl = chunk.rfind(b"\n")
-            if nl != -1:
-                delta_text = chunk[:nl + 1].decode("utf-8", errors="replace")
-                active_offset += nl + 1
+                while True:
+                    pos_before = f.tell()
+                    raw_line = f.readline()
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        active_offset = pos_before
+                        break
+                    active_offset = f.tell()
+                    rel = extract_relevant_line(raw_line)
+                    if rel:
+                        collected.append(rel)
+            delta_text = "".join(collected)
         except OSError:
             continue
 
@@ -563,6 +631,86 @@ OCR_ENGINE = LocalOcrEngine()
 atexit.register(OCR_ENGINE.close)
 
 
+def is_narration_thinking(row: dict[str, Any], block: dict[str, Any]) -> bool:
+    """识别 Claude Desktop 面向用户直接展示的阶段进展播报（thinkingDisplay='updates' / narration）。"""
+    if str(row.get("thinkingDisplay") or "").strip().lower() == "updates":
+        return True
+    sig = str(block.get("signature") or "").strip()
+    if sig:
+        try:
+            head = base64.b64decode(sig[:128] + "===")
+            if b"narration" in head:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def normalize_plan_status(raw: Any) -> str:
+    st = str(raw or "").strip().lower()
+    if st in ("in_progress", "active", "running", "current"):
+        return "in_progress"
+    if st in ("completed", "done", "finished"):
+        return "completed"
+    if st in ("skipped", "cancelled", "canceled"):
+        return "skipped"
+    if st in ("failed", "error"):
+        return "failed"
+    return "pending"
+
+
+def apply_plan_delta(items: list[dict[str, Any]], delta: dict[str, Any]) -> bool:
+    """将 update_plan 的增量推进参数（advance / done / start，1-based）应用到任务列表。"""
+    if not items:
+        return False
+    changed = False
+
+    def to_indices(val: Any) -> list[int]:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return [val]
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, int) and not isinstance(x, bool)]
+        return []
+
+    done_idxs = to_indices(delta.get("done"))
+    start_idxs = to_indices(delta.get("start"))
+    advance = bool(delta.get("advance"))
+
+    if done_idxs:
+        for idx1 in done_idxs:
+            pos = idx1 - 1
+            if 0 <= pos < len(items) and items[pos]["status"] != "completed":
+                items[pos]["status"] = "completed"
+                changed = True
+
+    if start_idxs:
+        for pos, it in enumerate(items):
+            if it["status"] == "in_progress" and (pos + 1) not in start_idxs and (pos + 1) not in done_idxs:
+                it["status"] = "completed"
+                changed = True
+        for idx1 in start_idxs:
+            pos = idx1 - 1
+            if 0 <= pos < len(items) and items[pos]["status"] != "in_progress":
+                items[pos]["status"] = "in_progress"
+                changed = True
+
+    if advance:
+        last_active = -1
+        for pos, it in enumerate(items):
+            if it["status"] == "in_progress":
+                it["status"] = "completed"
+                last_active = pos
+                changed = True
+        search_from = last_active + 1 if last_active >= 0 else 0
+        for pos in range(search_from, len(items)):
+            if items[pos]["status"] == "pending":
+                items[pos]["status"] = "in_progress"
+                changed = True
+                break
+
+    return changed
+
+
 def format_tool_use(name: str, inp: Any) -> tuple[str, str, str, bool, dict[str, Any] | None]:
     """
     将 tool_use 转成渲染数据结构：
@@ -584,7 +732,9 @@ def format_tool_use(name: str, inp: Any) -> tuple[str, str, str, bool, dict[str,
                 continue
             letter = chr(ord("A") + idx)
             label = str(act.get("label") or act.get("title") or act.get("name") or "").strip()
-            desc = str(act.get("description") or act.get("detail") or act.get("subtitle") or "").strip()
+            desc = str(
+                act.get("description") or act.get("line") or act.get("detail") or act.get("subtitle") or ""
+            ).strip()
             recommended = bool(act.get("recommended") or act.get("isRecommended") or act.get("default"))
             actions.append({"letter": letter, "label": label, "desc": desc, "recommended": recommended})
         structured = {"recap": recap, "ask": ask, "actions": actions}
@@ -609,17 +759,37 @@ def format_tool_use(name: str, inp: Any) -> tuple[str, str, str, bool, dict[str,
         body = "\n".join(md_lines) or json.dumps(inp, ensure_ascii=False, indent=2)[:800]
         return "tool", "提问与选项", body, True, None
 
-    # 3. 任务清单
-    if "todowrite" in lname or "update_steps" in lname:
-        todos = inp.get("todos") or inp.get("steps") or []
-        md_lines = []
-        for t in todos:
-            if not isinstance(t, dict):
-                continue
-            st = str(t.get("status") or "").lower()
-            mark = "x" if st in ("completed", "done") else " "
-            md_lines.append(f"- [{mark}] {t.get('content') or t.get('title') or ''}")
-        return "tool", "任务进度更新", "\n".join(md_lines) or "更新任务列表", True, None
+    # 3. 任务队列卡片 (mcp__ccd_turn__update_plan / TodoWrite / update_steps)
+    if "update_plan" in lname or "todowrite" in lname or "update_steps" in lname:
+        raw_items = inp.get("items") or inp.get("todos") or inp.get("steps")
+        intro = str(inp.get("intro") or "").strip()
+        if isinstance(raw_items, list) and raw_items:
+            plan_items = []
+            for t in raw_items:
+                if not isinstance(t, dict):
+                    continue
+                content = str(t.get("content") or t.get("title") or t.get("label") or "").strip()
+                if not content:
+                    continue
+                plan_items.append({"content": content, "status": normalize_plan_status(t.get("status"))})
+            structured_plan = {
+                "mode": "replace",
+                "intro": intro,
+                "items": plan_items,
+            }
+            preview_lines = ([intro] if intro else []) + [
+                f"- [{'x' if it['status'] == 'completed' else ' '}] {it['content']}" for it in plan_items
+            ]
+            return "plan", "任务进度", "\n".join(preview_lines) or "更新任务列表", True, structured_plan
+        if any(k in inp for k in ("advance", "done", "start")):
+            delta_payload = {
+                "mode": "delta",
+                "advance": bool(inp.get("advance")),
+                "done": inp.get("done"),
+                "start": inp.get("start"),
+            }
+            return "plan", "任务进度", "", False, delta_payload
+        return "tool", "任务进度更新", intro or "更新任务列表", bool(intro), None
 
     # 4. 计划方案
     if "exitplanmode" in lname or ("plan" in lname and isinstance(inp.get("plan"), str)):
@@ -671,6 +841,7 @@ class TranslatorState:
         self.active_session: dict[str, Any] | None = None
         self.messages: list[dict[str, Any]] = []
         self.msg_index: dict[str, int] = {}
+        self.active_plan_id = ""
         self.cache: collections.OrderedDict[str, str] = collections.OrderedDict()
         self.last_error = ""
         self.engine_ready = True
@@ -922,6 +1093,7 @@ class TranslatorState:
             if reset:
                 self.messages = []
                 self.msg_index = {}
+                self.active_plan_id = ""
                 self.generation += 1
                 changed = True
 
@@ -941,14 +1113,35 @@ class TranslatorState:
                             new_work = True
 
             if len(self.messages) > MAX_MESSAGES:
-                self.messages = self.messages[-MAX_MESSAGES:]
-                self.msg_index = {m["id"]: i for i, m in enumerate(self.messages)}
+                self._trim_messages_locked()
 
             if changed:
                 self._notify_change_locked()
 
         if new_work:
             self.wake_translate.set()
+
+    def _trim_messages_locked(self) -> None:
+        # 优先淘汰最早的普通工具调用与思考过程，避免密集工具调用把正文、任务队列和选项卡片挤出窗口
+        excess = len(self.messages) - MAX_MESSAGES
+        if excess <= 0:
+            return
+        drop_indices: set[int] = set()
+        for idx, m in enumerate(self.messages):
+            if len(drop_indices) >= excess:
+                break
+            if m["kind"] in ("tool", "thinking"):
+                drop_indices.add(idx)
+        if len(drop_indices) < excess:
+            for idx in range(len(self.messages)):
+                if len(drop_indices) >= excess:
+                    break
+                if idx not in drop_indices:
+                    drop_indices.add(idx)
+        self.messages = [m for idx, m in enumerate(self.messages) if idx not in drop_indices]
+        self.msg_index = {m["id"]: i for i, m in enumerate(self.messages)}
+        if self.active_plan_id and self.active_plan_id not in self.msg_index:
+            self.active_plan_id = ""
 
     def _append_jsonl_row_locked(self, row: dict[str, Any]) -> str:
         rtype = row.get("type")
@@ -1019,9 +1212,17 @@ class TranslatorState:
                     text = (block.get("thinking") or "").strip()
                     if not text:
                         continue
-                    mid = f"a:{base_id}:thinking:{idx}"
-                    if self._upsert_message_locked(mid, "assistant", "thinking", text, ts):
-                        outcome = "work"
+                    # Claude Desktop 的阶段进展播报（thinkingDisplay='updates' / narration）作为正文直接展示翻译
+                    if is_narration_thinking(row, block):
+                        mid = f"a:{base_id}:narration:{idx}"
+                        if self._upsert_message_locked(mid, "assistant", "text", text, ts):
+                            outcome = "work"
+                        else:
+                            outcome = outcome or "changed"
+                    else:
+                        mid = f"a:{base_id}:thinking:{idx}"
+                        if self._upsert_message_locked(mid, "assistant", "thinking", text, ts):
+                            outcome = "work"
                 elif btype == "image":
                     src = block.get("source") or {}
                     if src.get("type") == "base64" and src.get("data"):
@@ -1032,6 +1233,13 @@ class TranslatorState:
                     tname = str(block.get("name") or "tool")
                     tid = str(block.get("id") or f"{base_id}:{idx}")
                     kind, title, body, want_tr, structured = format_tool_use(tname, block.get("input"))
+                    if kind == "plan" and isinstance(structured, dict):
+                        plan_res = self._upsert_plan_locked(f"t:{tid}", title, body, ts, structured)
+                        if plan_res == "work":
+                            outcome = "work"
+                        elif plan_res:
+                            outcome = outcome or "changed"
+                        continue
                     mid = f"t:{tid}"
                     if self._upsert_message_locked(
                         mid,
@@ -1047,6 +1255,69 @@ class TranslatorState:
                     else:
                         outcome = outcome or "changed"
         return outcome
+
+    def _upsert_plan_locked(
+        self, mid: str, title: str, body: str, ts: str, structured: dict[str, Any]
+    ) -> str:
+        mode = structured.get("mode")
+        if mode == "delta":
+            if not self.active_plan_id or self.active_plan_id not in self.msg_index:
+                return ""
+            plan_msg = self.messages[self.msg_index[self.active_plan_id]]
+            plan_st = plan_msg.get("structured")
+            if not isinstance(plan_st, dict):
+                return ""
+            items = plan_st.get("items") or []
+            if not apply_plan_delta(items, structured):
+                return ""
+            # 同步状态到已翻译结构，避免重复调用翻译模型
+            tr_st = plan_msg.get("structured_tr")
+            if isinstance(tr_st, dict) and isinstance(tr_st.get("items"), list):
+                for pos, it in enumerate(items):
+                    if pos < len(tr_st["items"]):
+                        tr_st["items"][pos]["status"] = it["status"]
+            if ts:
+                plan_msg["timestamp"] = ts
+            return "changed"
+
+        new_items = [dict(it) for it in (structured.get("items") or [])]
+        new_intro = str(structured.get("intro") or "").strip()
+        clean_struct = {"intro": new_intro, "items": new_items}
+
+        # 若与当前活跃计划条目内容完全一致，仅原地更新状态避免刷屏
+        if self.active_plan_id and self.active_plan_id in self.msg_index:
+            prev_msg = self.messages[self.msg_index[self.active_plan_id]]
+            prev_st = prev_msg.get("structured") or {}
+            prev_items = prev_st.get("items") or []
+            if [it.get("content") for it in prev_items] == [it.get("content") for it in new_items] and (
+                not new_intro or new_intro == prev_st.get("intro")
+            ):
+                changed = False
+                for pos, it in enumerate(new_items):
+                    if prev_items[pos].get("status") != it["status"]:
+                        prev_items[pos]["status"] = it["status"]
+                        changed = True
+                tr_st = prev_msg.get("structured_tr")
+                if isinstance(tr_st, dict) and isinstance(tr_st.get("items"), list):
+                    for pos, it in enumerate(new_items):
+                        if pos < len(tr_st["items"]):
+                            tr_st["items"][pos]["status"] = it["status"]
+                if ts:
+                    prev_msg["timestamp"] = ts
+                return "changed" if changed else ""
+
+        self.active_plan_id = mid
+        started = self._upsert_message_locked(
+            mid,
+            "assistant",
+            "plan",
+            body,
+            ts,
+            title=title,
+            translate_tool=True,
+            structured=clean_struct,
+        )
+        return "work" if started else "changed"
 
     def _attach_tool_result_locked(self, tool_use_id: str, block: dict[str, Any]) -> bool:
         mid = f"t:{tool_use_id}"
@@ -1146,14 +1417,14 @@ class TranslatorState:
         if kind == "tool" and not translate_tool:
             status = "done"
             translation = source
-        elif kind != "wrap_up" and not needs_translation(source, self.target_en):
+        elif kind not in ("wrap_up", "plan") and not needs_translation(source, self.target_en):
             status = "done"
             translation = source
         elif role == "user" and not self.translate_user:
             status = "skipped"
         elif kind == "thinking" and not self.show_thinking:
             status = "skipped"
-        elif kind in ("tool", "wrap_up") and not self.show_tools:
+        elif kind == "tool" and not self.show_tools:
             status = "skipped"
 
         item = {
@@ -1183,8 +1454,8 @@ class TranslatorState:
         with self.lock:
             if self.paused:
                 return None
-            # 优先级：最新正文与 A/B/C 选项卡片 > 工具与图片 > 思考过程
-            for preferred in ("text", "wrap_up", "tool", "image", "thinking"):
+            # 优先级：最新正文、任务队列与选项卡片 > 工具与图片 > 思考过程
+            for preferred in ("text", "plan", "wrap_up", "tool", "image", "thinking"):
                 for item in reversed(self.messages):
                     if item["kind"] != preferred:
                         continue
@@ -1192,7 +1463,7 @@ class TranslatorState:
                         continue
                     if item["kind"] == "thinking" and not self.show_thinking:
                         continue
-                    if item["kind"] in ("tool", "wrap_up") and not self.show_tools:
+                    if item["kind"] == "tool" and not self.show_tools:
                         continue
                     if item["kind"] == "image" and not self.translate_images:
                         continue
@@ -1511,6 +1782,70 @@ class TranslatorState:
             self._update_item(gen, mid, translation=prefix + "\n".join(out_lines))
         return "\n".join(out_lines)
 
+    def _translate_plan(self, gen: int, mid: str, structured: dict[str, Any]) -> None:
+        raw_items = list(structured.get("items") or [])
+        tr_obj: dict[str, Any] = {"intro": "", "items": []}
+
+        def sync_latest_statuses(items_tr: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            # 读取最新状态，避免翻译耗时期间收到的增量状态推进被旧快照覆盖
+            with self.lock:
+                idx = self.msg_index.get(mid)
+                latest_items = (
+                    ((self.messages[idx].get("structured") or {}).get("items") or [])
+                    if idx is not None and gen == self.generation
+                    else []
+                )
+            merged = []
+            for pos, it in enumerate(items_tr):
+                cur_status = latest_items[pos]["status"] if pos < len(latest_items) else it["status"]
+                merged.append({"content": it["content"], "status": cur_status})
+            return merged
+
+        try:
+            intro = str(structured.get("intro") or "").strip()
+            if intro:
+                tr_obj["intro"] = self._translate_one_segment(
+                    intro,
+                    lambda p: self._update_item(
+                        gen, mid, structured_tr={"intro": p, "items": sync_latest_statuses(tr_obj["items"])}
+                    ),
+                )
+                self._update_item(
+                    gen, mid, structured_tr={"intro": tr_obj["intro"], "items": sync_latest_statuses(tr_obj["items"])}
+                )
+            tr_items: list[dict[str, Any]] = []
+            for it in raw_items:
+                if gen != self.generation or self.stop_event.is_set():
+                    return
+                src_content = str(it.get("content") or "").strip()
+                st_val = str(it.get("status") or "pending")
+                if not src_content:
+                    continue
+                tr_text = self._translate_one_segment(
+                    src_content,
+                    lambda p, prev=list(tr_items), s=st_val: self._update_item(
+                        gen,
+                        mid,
+                        structured_tr={
+                            "intro": tr_obj["intro"],
+                            "items": sync_latest_statuses(prev + [{"content": p, "status": s}]),
+                        },
+                    ),
+                )
+                tr_items.append({"content": tr_text, "status": st_val})
+                tr_obj["items"] = sync_latest_statuses(tr_items)
+                self._update_item(gen, mid, structured_tr=dict(tr_obj))
+            with self.lock:
+                self.engine_ready = True
+            final_items = sync_latest_statuses(tr_items)
+            tr_obj["items"] = final_items
+            summary = "\n".join(filter(None, [tr_obj["intro"]] + [it["content"] for it in final_items]))
+            self._update_item(gen, mid, translation=summary, structured_tr=tr_obj, status="done", error="")
+        except Exception as exc:
+            with self.lock:
+                self.engine_ready = False
+            self._update_item(gen, mid, status="error", error=str(exc)[:180])
+
     def _translate_wrap_up(self, gen: int, mid: str, structured: dict[str, Any]) -> None:
         tr_obj: dict[str, Any] = {"recap": "", "ask": "", "actions": []}
         try:
@@ -1640,6 +1975,8 @@ class TranslatorState:
                 item = dict(self.messages[idx])
             if kind == "wrap_up" and item.get("structured"):
                 self._translate_wrap_up(gen, mid, item["structured"])
+            elif kind == "plan" and item.get("structured"):
+                self._translate_plan(gen, mid, item["structured"])
             elif kind == "image":
                 self._translate_image(gen, mid, item.get("image_b64") or "")
             else:
@@ -1656,7 +1993,7 @@ class TranslatorState:
             for m in self.messages:
                 if m["kind"] == "thinking" and not self.show_thinking:
                     continue
-                if m["kind"] in ("tool", "wrap_up") and not self.show_tools:
+                if m["kind"] == "tool" and not self.show_tools:
                     continue
                 if m["kind"] == "image" and not self.translate_images:
                     continue
@@ -1705,6 +2042,7 @@ class TranslatorState:
             self.selected_session_id = sid
             self.messages = []
             self.msg_index = {}
+            self.active_plan_id = ""
             self.generation += 1
             self._notify_change_locked()
         self._send_watcher_cmd({"session_id": sid})
@@ -1729,9 +2067,7 @@ class TranslatorState:
                 self.show_tools = bool(args["show_tools"])
                 if self.show_tools:
                     for m in self.messages:
-                        if m["kind"] in ("tool", "wrap_up") and m["status"] == "skipped" and (
-                            m.get("translate_tool") or m["kind"] == "wrap_up"
-                        ):
+                        if m["kind"] == "tool" and m["status"] == "skipped" and m.get("translate_tool"):
                             m["status"] = "pending"
                             trigger = True
             if "translate_images" in args:
@@ -1769,13 +2105,13 @@ class TranslatorState:
                     m["translation"] = m["source"]
                 elif m["kind"] == "image":
                     continue
-                elif m["kind"] != "wrap_up" and not needs_translation(m["source"], self.target_en):
+                elif m["kind"] not in ("wrap_up", "plan") and not needs_translation(m["source"], self.target_en):
                     m["status"] = "done"
                     m["translation"] = m["source"]
                 elif (
                     (m["role"] == "user" and not self.translate_user)
                     or (m["kind"] == "thinking" and not self.show_thinking)
-                    or (m["kind"] in ("tool", "wrap_up") and not self.show_tools)
+                    or (m["kind"] == "tool" and not self.show_tools)
                 ):
                     m["status"] = "skipped"
                     m["translation"] = ""

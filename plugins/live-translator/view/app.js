@@ -409,6 +409,81 @@ function syncSessionSelect(state) {
   sessionSelect.value = selected;
 }
 
+function renderPlanCard(m) {
+  const card = document.createElement("section");
+  card.className = "plan-card";
+
+  const orig = m.structured || {};
+  const tr = m.structured_tr || {};
+  const introText = tr.intro || orig.intro || "";
+  if (introText) {
+    const introEl = document.createElement("div");
+    introEl.className = "plan-intro";
+    renderInline(introEl, introText);
+    card.appendChild(introEl);
+  }
+
+  const origItems = Array.isArray(orig.items) ? orig.items : [];
+  const trItems = Array.isArray(tr.items) ? tr.items : [];
+  const count = Math.max(origItems.length, trItems.length);
+  if (count > 0) {
+    const list = document.createElement("ul");
+    list.className = "plan-list";
+    for (let i = 0; i < count; i++) {
+      const oIt = origItems[i] || {};
+      const tIt = trItems[i] || {};
+      const status = oIt.status || tIt.status || "pending";
+      const text = tIt.content || oIt.content || "";
+
+      const row = document.createElement("li");
+      row.className = `plan-item is-${status}`;
+
+      const icon = document.createElement("span");
+      icon.className = `plan-icon is-${status}`;
+      icon.setAttribute("aria-hidden", "true");
+      if (status === "completed") {
+        icon.textContent = "✓";
+      } else if (status === "failed") {
+        icon.textContent = "!";
+      } else if (status === "skipped") {
+        icon.textContent = "–";
+      }
+
+      const txt = document.createElement("span");
+      txt.className = "plan-text";
+      renderInline(txt, text);
+
+      row.appendChild(icon);
+      row.appendChild(txt);
+      list.appendChild(row);
+    }
+    card.appendChild(list);
+  }
+
+  if (m.status === "error") {
+    const errEl = document.createElement("div");
+    errEl.className = "err-note";
+    errEl.textContent = `翻译失败：${m.error || "服务暂不可用"}`;
+    card.appendChild(errEl);
+  } else if (m.status === "streaming" || m.status === "pending") {
+    const cur = document.createElement("span");
+    cur.className = "cursor";
+    card.appendChild(cur);
+  }
+
+  if (showSource && m.source) {
+    const srcBox = document.createElement("div");
+    srcBox.className = "source-box";
+    const srcBody = document.createElement("div");
+    srcBody.className = "md";
+    renderMarkdown(srcBody, m.source, false);
+    srcBox.appendChild(srcBody);
+    card.appendChild(srcBox);
+  }
+
+  return card;
+}
+
 function renderWrapUpCard(m) {
   const card = document.createElement("section");
   card.className = "wrapup-card";
@@ -562,7 +637,7 @@ function render(state) {
     showSource,
     needs_api_key: state.needs_api_key,
     messages: (state.messages || []).map(m => [
-      m.id, m.status, m.translation, m.source, m.error, m.tool_result, m.structured_tr,
+      m.id, m.status, m.translation, m.source, m.error, m.tool_result, m.structured, m.structured_tr,
     ]),
   });
   if (renderKey === lastRenderKey) return;
@@ -588,6 +663,11 @@ function render(state) {
   }
 
   for (const m of msgs) {
+    if (m.kind === "plan") {
+      feed.appendChild(renderPlanCard(m));
+      continue;
+    }
+
     if (m.kind === "wrap_up") {
       feed.appendChild(renderWrapUpCard(m));
       continue;
