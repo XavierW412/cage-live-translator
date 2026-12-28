@@ -33,6 +33,13 @@ def make_isolated_state(engine: str = "local") -> server.TranslatorState:
     st.messages = []
     st.msg_index = {}
     st.active_plan_id = ""
+    st.active_offset = 0
+    st.session_cache = collections.OrderedDict()
+    st.loading = False
+    st.switch_cond = threading.Condition(st.lock)
+    st.last_req_id = 0
+    st.acked_req_id = 0
+    st.watcher_proc = None
     st.cache = collections.OrderedDict()
     st.selected_session_id = ""
     st.sessions = []
@@ -324,6 +331,130 @@ class LiveTranslatorTests(unittest.TestCase):
         st._trim_messages_locked()
         self.assertEqual(len(st.messages), server.MAX_MESSAGES)
         self.assertIn("a:keep:text", st.msg_index)
+
+    def test_auto_user_prompt_filtered_but_tool_result_kept(self) -> None:
+        st = make_isolated_state("local")
+        st.translate_user = True
+        st.show_tools = False
+
+        # 先记录一次工具调用
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:20:00Z",
+            "message": {
+                "id": "msg_read_1",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tu_read_img",
+                    "name": "Read",
+                    "input": {"file_path": "/tmp/ref.png"},
+                }],
+            },
+        })
+        # Claude 自动压缩续接产生的非人类 user 消息：正文应被过滤，但 tool_result 缩略图应绑定成功
+        st._append_jsonl_row_locked({
+            "type": "user",
+            "isCompactSummary": True,
+            "isVisibleInTranscriptOnly": True,
+            "timestamp": "2026-12-28T11:20:01Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_read_img",
+                        "content": [
+                            {"type": "text", "text": "Loaded reference image"},
+                            {"type": "image_thumb", "uri": "data:image/jpeg;base64,AAA="},
+                        ],
+                    },
+                    {"type": "text", "text": "This session is being continued from a previous conversation..."},
+                ],
+            },
+        })
+
+        vis = st.get_state()["messages"]
+        self.assertEqual(len(vis), 1)
+        self.assertEqual(vis[0]["kind"], "tool")
+        self.assertEqual(vis[0]["tool_thumbs"], ["data:image/jpeg;base64,AAA="])
+
+    def test_subagent_and_background_job_cards(self) -> None:
+        st = make_isolated_state("local")
+        st.show_tools = False
+        st._translate_one_segment = lambda txt, _cb: f"ZH({txt})"  # type: ignore[method-assign]
+
+        st._append_jsonl_row_locked({
+            "type": "assistant",
+            "timestamp": "2026-12-28T11:21:00Z",
+            "message": {
+                "id": "msg_ag1",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_ag_1",
+                        "name": "Agent",
+                        "input": {
+                            "description": "Read Qt-Rust binding pages",
+                            "subagent_type": "web-fetch",
+                            "prompt": "Fetch docs...",
+                        },
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "tu_bg_1",
+                        "name": "mcp__computer__command_job",
+                        "input": {"job": "job-1", "wait_seconds": 30},
+                    },
+                ],
+            },
+        })
+        vis = st.get_state()["messages"]
+        self.assertEqual([m["kind"] for m in vis], ["subagent", "subagent"])
+        st._translate_subagent(st.generation, vis[0]["id"], vis[0]["structured"])
+        # 收到 tool_result 后自动标为完成
+        st._append_jsonl_row_locked({
+            "type": "user",
+            "timestamp": "2026-12-28T11:21:05Z",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "tu_ag_1", "content": "Fetched OK"}],
+            },
+        })
+        vis2 = st.get_state()["messages"]
+        self.assertEqual(vis2[0]["structured_tr"]["desc"], "ZH(Read Qt-Rust binding pages)")
+        self.assertTrue(vis2[0]["structured_tr"]["done"])
+
+    def test_session_snapshot_instant_restore(self) -> None:
+        st = make_isolated_state("local")
+        sent_cmds: list[dict[str, object]] = []
+        st._send_watcher_cmd = lambda payload: sent_cmds.append(dict(payload))  # type: ignore[method-assign]
+
+        st._ingest_poll_data({
+            "sessions": [
+                {"id": "s1", "title": "S1", "project": "P1", "mtime_ms": 2},
+                {"id": "s2", "title": "S2", "project": "P2", "mtime_ms": 1},
+            ],
+            "active": {"id": "s1", "title": "S1", "project": "P1", "mtime_ms": 2},
+            "reset": True,
+            "offset": 4096,
+            "delta": json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-28T11:00:00Z",
+                "message": {"id": "m1", "content": [{"type": "text", "text": "Hello S1"}]},
+            }) + "\n",
+        })
+        st.messages[0]["translation"] = "你好 S1"
+        st.messages[0]["status"] = "done"
+
+        # 切到未缓存的 s2（无后台线程回包，先模拟切回 s1 时验证快照瞬时恢复）
+        st._save_current_session_locked()
+        st.active_session = {"id": "s2", "title": "S2", "project": "P2", "mtime_ms": 1}
+        st.messages = []
+        st.msg_index = {}
+
+        res = st.select_session("s1")
+        self.assertFalse(res["loading"])
+        self.assertEqual(len(res["messages"]), 1)
+        self.assertEqual(res["messages"][0]["translation"], "你好 S1")
+        self.assertEqual(sent_cmds[-1]["offset"], 4096)
 
 
 if __name__ == "__main__":

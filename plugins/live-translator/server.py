@@ -93,9 +93,14 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-# 单条常驻流式监听脚本：在工作区内以 0.12s 轻量 stat 检测 .jsonl 增量，按行过滤内部大块并实时 push。
+# 单条常驻流式监听脚本：在工作区内高频轻量检测焦点切换与 .jsonl 增量，按行瘦身并实时 push。
 REMOTE_WATCHER_SCRIPT = r"""
-import collections, json, pathlib, select, sys, time
+import base64, collections, io, json, pathlib, select, sys, time
+
+try:
+    from PIL import Image as _PILImage
+except Exception:
+    _PILImage = None
 
 home = pathlib.Path.home()
 max_reset_bytes = 16 * 1024 * 1024
@@ -103,9 +108,26 @@ max_reset_lines = 160
 want_sid = ""
 active_path = ""
 active_offset = 0
+pending_req_id = 0
+resume_hint = ("", 0)
 last_scan = 0.0
 last_sessions_sig = ""
 cached_sessions = []
+meta_file_cache = {}
+STRUCTURED_TOOLS = ("wrap_up", "update_plan", "todowrite", "update_steps", "askuserquestion", "ask_question", "exitplanmode")
+
+def make_tool_thumb(b64_data):
+    if not b64_data or _PILImage is None or len(b64_data) > 6_000_000:
+        return ""
+    try:
+        raw = base64.b64decode(b64_data)
+        im = _PILImage.open(io.BytesIO(raw))
+        im.thumbnail((240, 160))
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, format="JPEG", quality=68)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return ""
 
 def extract_relevant_line(raw_line):
     # 快速过滤非对话内部行（如几百 KB 的 api-request-blob / api-request-shape / attachment）
@@ -117,19 +139,25 @@ def extract_relevant_line(raw_line):
         return None
     if not isinstance(obj, dict):
         return None
-    if obj.get("type") not in ("user", "assistant"):
+    rtype = obj.get("type")
+    if rtype not in ("user", "assistant"):
         return None
     if obj.get("isMeta") or obj.get("isSidechain"):
         return None
-    # 对超长行做轻量瘦身：剔除宿主机不使用的顶层 toolUseResult 副本与工具返回里的巨型图片/长文本，保留用户直发图片与正文
-    if len(raw_line) > 16 * 1024:
-        trimmed = False
-        if "toolUseResult" in obj:
-            obj.pop("toolUseResult", None)
+
+    trimmed = False
+    for drop_key in ("toolUseResult", "requestRef", "mcpSkillEntries"):
+        if drop_key in obj:
+            obj.pop(drop_key, None)
             trimmed = True
-        msg = obj.get("message")
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if obj.get("type") == "user" and isinstance(content, list):
+
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        if "usage" in msg:
+            msg.pop("usage", None)
+            trimmed = True
+        content = msg.get("content")
+        if rtype == "user" and isinstance(content, list):
             for blk in content:
                 if not isinstance(blk, dict) or blk.get("type") != "tool_result":
                     continue
@@ -139,23 +167,50 @@ def extract_relevant_line(raw_line):
                     trimmed = True
                 elif isinstance(rc, list):
                     new_rc = []
+                    thumb_cnt = 0
+                    blk_changed = False
                     for sub in rc:
                         if not isinstance(sub, dict):
                             continue
-                        if sub.get("type") == "image":
-                            new_rc.append({"type": "text", "text": "[工具返回图片]"})
-                            trimmed = True
-                        elif sub.get("type") == "text":
+                        st_type = sub.get("type")
+                        if st_type == "image":
+                            src = sub.get("source") or {}
+                            b64 = src.get("data") if src.get("type") == "base64" else ""
+                            uri = make_tool_thumb(b64) if thumb_cnt < 4 else ""
+                            if uri:
+                                new_rc.append({"type": "image_thumb", "uri": uri})
+                                thumb_cnt += 1
+                            blk_changed = True
+                        elif st_type == "text":
                             st = sub.get("text")
                             if isinstance(st, str) and len(st) > 1200:
                                 new_rc.append({"type": "text", "text": st[:1200] + "\n..."})
-                                trimmed = True
+                                blk_changed = True
                             else:
                                 new_rc.append(sub)
-                    if trimmed:
+                    if blk_changed:
                         blk["content"] = new_rc
-        if trimmed:
-            return json.dumps(obj, ensure_ascii=False) + "\n"
+                        trimmed = True
+        elif rtype == "assistant" and isinstance(content, list):
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                bt = blk.get("type")
+                if bt == "thinking":
+                    sig = blk.get("signature")
+                    if isinstance(sig, str) and len(sig) > 128:
+                        blk["signature"] = sig[:128]
+                        trimmed = True
+                elif bt == "tool_use":
+                    tname = str(blk.get("name") or "").lower()
+                    inp = blk.get("input")
+                    if isinstance(inp, dict) and not any(k in tname for k in STRUCTURED_TOOLS):
+                        for ik, iv in list(inp.items()):
+                            if isinstance(iv, str) and len(iv) > 1200:
+                                inp[ik] = iv[:1200] + "\n..."
+                                trimmed = True
+    if trimmed:
+        return json.dumps(obj, ensure_ascii=False) + "\n"
     return raw_line.decode("utf-8", errors="replace")
 
 def scan_sessions():
@@ -163,20 +218,31 @@ def scan_sessions():
     dp_root = home / ".local/share/desktop-profiles"
     if dp_root.is_dir():
         for mf in dp_root.glob("*/data/claude-code-sessions/*/*/local_*.json"):
+            mkey = str(mf)
             try:
-                d = json.loads(mf.read_text(errors="replace"))
-            except Exception:
+                mst = mf.stat()
+            except OSError:
                 continue
-            cid = d.get("cliSessionId")
-            if not cid:
-                continue
-            meta_by_cli[cid] = {
-                "title": (d.get("title") or "").strip(),
-                "cwd": (d.get("cwd") or "").strip(),
-                "focused_at": int(d.get("lastFocusedAt") or 0),
-                "activity_at": int(d.get("lastActivityAt") or 0),
-                "archived": bool(d.get("isArchived")),
-            }
+            sig = (mst.st_mtime_ns, mst.st_size)
+            cached = meta_file_cache.get(mkey)
+            if cached and cached[0] == sig:
+                cid, info = cached[1]
+            else:
+                try:
+                    d = json.loads(mf.read_text(errors="replace"))
+                except Exception:
+                    continue
+                cid = d.get("cliSessionId") or ""
+                info = {
+                    "title": (d.get("title") or "").strip(),
+                    "cwd": (d.get("cwd") or "").strip(),
+                    "focused_at": int(d.get("lastFocusedAt") or 0),
+                    "activity_at": int(d.get("lastActivityAt") or 0),
+                    "archived": bool(d.get("isArchived")),
+                }
+                meta_file_cache[mkey] = (sig, (cid, info))
+            if cid:
+                meta_by_cli[cid] = info
 
     roots = []
     wb = home / ".local/share/workbench/claude-accounts"
@@ -212,7 +278,7 @@ def scan_sessions():
             if archived:
                 title = f"[已归档] {title}"
             mtime_ms = int(st.st_mtime * 1000)
-            rank = max(mtime_ms, m.get("focused_at", 0), m.get("activity_at", 0))
+            focused_at = int(m.get("focused_at") or 0)
             sessions.append({
                 "id": sid,
                 "path": rp,
@@ -220,10 +286,14 @@ def scan_sessions():
                 "project": project[:40],
                 "size": st.st_size,
                 "mtime_ms": mtime_ms,
+                "focused_at": focused_at,
                 "archived": archived,
-                "rank": rank,
             })
-    sessions.sort(key=lambda x: (not x["archived"], x["rank"]), reverse=True)
+    # 自动跟随以 Claude Desktop 实际聚焦时间 focused_at 为第一优先级，避免被后台跑任务的会话抢走焦点
+    sessions.sort(
+        key=lambda x: (not x["archived"], 1 if x["focused_at"] > 0 else 0, x["focused_at"], x["mtime_ms"]),
+        reverse=True,
+    )
     return sessions[:18]
 
 def emit(obj):
@@ -238,8 +308,8 @@ def pick_session(sessions):
     return sessions[0] if sessions else None
 
 while True:
-    # 非阻塞接收来自宿主机的控制指令（切换会话/强刷）
-    rlist, _, _ = select.select([sys.stdin], [], [], 0.12)
+    # 非阻塞接收来自宿主机的控制指令（切换会话/增量续读）
+    rlist, _, _ = select.select([sys.stdin], [], [], 0.08)
     force_scan = False
     if rlist:
         line = sys.stdin.readline()
@@ -249,6 +319,10 @@ while True:
             cmd = json.loads(line)
             if "session_id" in cmd:
                 want_sid = str(cmd.get("session_id") or "")
+                hint_sid = str(cmd.get("hint_session_id") or want_sid)
+                hint_off = int(cmd.get("offset") or 0)
+                resume_hint = (hint_sid, hint_off)
+                pending_req_id = int(cmd.get("req_id") or 0)
                 active_path = ""
                 active_offset = 0
                 force_scan = True
@@ -256,7 +330,7 @@ while True:
             pass
 
     now = time.monotonic()
-    if force_scan or not cached_sessions or (now - last_scan >= 1.0):
+    if force_scan or not cached_sessions or (now - last_scan >= 0.3):
         cached_sessions = scan_sessions()
         last_scan = now
 
@@ -265,9 +339,11 @@ while True:
     sess_sig = json.dumps(sess_pub, ensure_ascii=False)
 
     if not chosen:
-        if sess_sig != last_sessions_sig or force_scan:
+        if sess_sig != last_sessions_sig or force_scan or pending_req_id:
             last_sessions_sig = sess_sig
-            emit({"sessions": sess_pub, "active": None, "reset": True, "offset": 0, "delta": ""})
+            req_out = pending_req_id
+            pending_req_id = 0
+            emit({"sessions": sess_pub, "active": None, "reset": True, "offset": 0, "delta": "", "req_id": req_out})
         continue
 
     p = pathlib.Path(chosen["path"])
@@ -279,31 +355,59 @@ while True:
     reset = False
     delta_text = ""
     if chosen["path"] != active_path or size < active_offset:
-        reset = True
-        start = max(0, size - max_reset_bytes)
-        try:
-            kept = collections.deque(maxlen=max_reset_lines)
-            with p.open("rb") as f:
-                f.seek(start)
-                if start > 0:
-                    f.readline()
-                while True:
-                    pos_before = f.tell()
-                    raw_line = f.readline()
-                    if not raw_line:
-                        active_offset = pos_before
-                        break
-                    if not raw_line.endswith(b"\n"):
-                        active_offset = pos_before
-                        break
-                    active_offset = f.tell()
-                    rel = extract_relevant_line(raw_line)
-                    if rel:
-                        kept.append(rel)
-            delta_text = "".join(kept)
+        hint_sid, hint_off = resume_hint
+        resume_hint = ("", 0)
+        if chosen["id"] == hint_sid and 0 < hint_off <= size:
+            # 命中宿主机内存快照：直接从上次记录的偏移量增量续读，实现零扫描秒切
+            reset = False
             active_path = chosen["path"]
-        except OSError:
-            continue
+            active_offset = hint_off
+            if size > active_offset:
+                try:
+                    collected = []
+                    with p.open("rb") as f:
+                        f.seek(active_offset)
+                        while True:
+                            pos_before = f.tell()
+                            raw_line = f.readline()
+                            if not raw_line:
+                                break
+                            if not raw_line.endswith(b"\n"):
+                                active_offset = pos_before
+                                break
+                            active_offset = f.tell()
+                            rel = extract_relevant_line(raw_line)
+                            if rel:
+                                collected.append(rel)
+                    delta_text = "".join(collected)
+                except OSError:
+                    continue
+        else:
+            reset = True
+            start = max(0, size - max_reset_bytes)
+            try:
+                kept = collections.deque(maxlen=max_reset_lines)
+                with p.open("rb") as f:
+                    f.seek(start)
+                    if start > 0:
+                        f.readline()
+                    while True:
+                        pos_before = f.tell()
+                        raw_line = f.readline()
+                        if not raw_line:
+                            active_offset = pos_before
+                            break
+                        if not raw_line.endswith(b"\n"):
+                            active_offset = pos_before
+                            break
+                        active_offset = f.tell()
+                        rel = extract_relevant_line(raw_line)
+                        if rel:
+                            kept.append(rel)
+                delta_text = "".join(kept)
+                active_path = chosen["path"]
+            except OSError:
+                continue
     elif size > active_offset:
         try:
             collected = []
@@ -325,14 +429,17 @@ while True:
         except OSError:
             continue
 
-    if reset or delta_text or sess_sig != last_sessions_sig:
+    if reset or delta_text or sess_sig != last_sessions_sig or pending_req_id:
         last_sessions_sig = sess_sig
+        req_out = pending_req_id
+        pending_req_id = 0
         emit({
             "sessions": sess_pub,
             "active": {k: chosen[k] for k in ("id", "path", "title", "project", "mtime_ms")},
             "reset": reset,
             "offset": active_offset,
             "delta": delta_text,
+            "req_id": req_out,
         })
 """
 
@@ -631,6 +738,24 @@ OCR_ENGINE = LocalOcrEngine()
 atexit.register(OCR_ENGINE.close)
 
 
+def is_auto_user_row(row: dict[str, Any], text: str = "") -> bool:
+    """识别 Claude 内部自动注入的非人类 user 提示词（如上下文压缩续接、技能注入、后台任务通知）。"""
+    if row.get("isMeta") or row.get("isCompactSummary") or row.get("isVisibleInTranscriptOnly"):
+        return True
+    origin = row.get("origin")
+    if isinstance(origin, dict):
+        okind = str(origin.get("kind") or "").strip().lower()
+        if okind and okind != "human":
+            return True
+    turn_origin = str(row.get("turnOrigin") or "").strip().lower()
+    if turn_origin and turn_origin != "human":
+        return True
+    clean = text.lstrip()
+    if clean.startswith("This session is being continued from a previous conversation"):
+        return True
+    return False
+
+
 def is_narration_thinking(row: dict[str, Any], block: dict[str, Any]) -> bool:
     """识别 Claude Desktop 面向用户直接展示的阶段进展播报（thinkingDisplay='updates' / narration）。"""
     if str(row.get("thinkingDisplay") or "").strip().lower() == "updates":
@@ -797,7 +922,33 @@ def format_tool_use(name: str, inp: Any) -> tuple[str, str, str, bool, dict[str,
         if plan_text:
             return "tool", "执行计划方案", plan_text[:5000], True, None
 
-    # 5. 普通开发工具
+    # 5. Subagent 子代理与后台任务卡片 (Agent / Task / command_job / background run_command)
+    if lname in ("agent", "task") or lname.endswith("__agent") or lname.endswith("__task"):
+        agent_type = str(inp.get("subagent_type") or inp.get("role") or inp.get("type") or "subagent").strip()
+        desc = str(inp.get("description") or inp.get("summary") or "").strip()
+        prompt_txt = str(inp.get("prompt") or "").strip()
+        summary = desc or prompt_txt.splitlines()[0][:120] if (desc or prompt_txt) else "执行子代理任务"
+        structured_sub = {
+            "kind_label": "子代理",
+            "badge": agent_type,
+            "desc": summary,
+            "done": False,
+        }
+        return "subagent", f"子代理 · {agent_type}", summary, True, structured_sub
+
+    if "command_job" in lname or ("run_command" in lname and bool(inp.get("background"))):
+        job_id = str(inp.get("job") or "").strip()
+        cmd_preview = str(inp.get("command") or "").strip().splitlines()[0][:100] if inp.get("command") else ""
+        desc = str(inp.get("description") or cmd_preview or (f"等待后台任务 {job_id}" if job_id else "运行后台命令")).strip()
+        structured_bg = {
+            "kind_label": "后台任务",
+            "badge": job_id or "background",
+            "desc": desc,
+            "done": False,
+        }
+        return "subagent", f"后台任务 · {job_id or 'bg'}", desc, bool(inp.get("description")), structured_bg
+
+    # 6. 普通开发工具
     short_name = name.split("__")[-1]
     cmd = inp.get("command") or inp.get("CommandLine") or inp.get("cmd")
     desc = inp.get("description") or inp.get("summary") or ""
@@ -839,9 +990,15 @@ class TranslatorState:
         self.selected_session_id = ""
         self.sessions: list[dict[str, Any]] = []
         self.active_session: dict[str, Any] | None = None
+        self.active_offset = 0
         self.messages: list[dict[str, Any]] = []
         self.msg_index: dict[str, int] = {}
         self.active_plan_id = ""
+        self.session_cache: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        self.loading = True
+        self.switch_cond = threading.Condition(self.lock)
+        self.last_req_id = 0
+        self.acked_req_id = 0
         self.cache: collections.OrderedDict[str, str] = collections.OrderedDict()
         self.last_error = ""
         self.engine_ready = True
@@ -1075,11 +1232,42 @@ class TranslatorState:
             if not self.stop_event.is_set():
                 self.stop_event.wait(1.8)
 
+    def _save_current_session_locked(self) -> None:
+        if not self.active_session or not self.active_session.get("id"):
+            return
+        sid = str(self.active_session["id"])
+        self.session_cache[sid] = {
+            "active_session": dict(self.active_session),
+            "active_offset": self.active_offset,
+            "messages": list(self.messages),
+            "msg_index": dict(self.msg_index),
+            "active_plan_id": self.active_plan_id,
+        }
+        self.session_cache.move_to_end(sid)
+        while len(self.session_cache) > 8:
+            self.session_cache.popitem(last=False)
+
+    def _restore_session_locked(self, sid: str) -> int:
+        snap = self.session_cache.get(sid)
+        if not snap:
+            return 0
+        self.session_cache.move_to_end(sid)
+        self.active_session = dict(snap["active_session"])
+        self.active_offset = int(snap["active_offset"] or 0)
+        self.messages = list(snap["messages"])
+        self.msg_index = dict(snap["msg_index"])
+        self.active_plan_id = str(snap["active_plan_id"] or "")
+        self.loading = False
+        self.generation += 1
+        return self.active_offset
+
     def _ingest_poll_data(self, data: dict[str, Any]) -> None:
         sessions = data.get("sessions") or []
         active = data.get("active")
         reset = bool(data.get("reset"))
         delta = data.get("delta") or ""
+        offset = int(data.get("offset") or 0)
+        req_id = int(data.get("req_id") or 0)
 
         new_work = False
         changed = False
@@ -1087,15 +1275,35 @@ class TranslatorState:
             if self.last_error:
                 self.last_error = ""
                 changed = True
+            if self.loading:
+                self.loading = False
+                changed = True
             self.sessions = sessions
+
+            prev_sid = str((self.active_session or {}).get("id") or "")
+            next_sid = str((active or {}).get("id") or "")
+            if prev_sid and next_sid and prev_sid != next_sid:
+                self._save_current_session_locked()
+
             self.active_session = active
+            if offset > 0 or reset:
+                self.active_offset = offset
 
             if reset:
+                # 若曾缓存过目标会话，复用既有译文避免切回时重复翻译闪烁
+                prev_translated: dict[str, dict[str, Any]] = {}
+                snap = self.session_cache.get(next_sid) if next_sid else None
+                if snap:
+                    for old_m in snap.get("messages") or []:
+                        if old_m.get("status") == "done":
+                            prev_translated[old_m["id"]] = old_m
                 self.messages = []
                 self.msg_index = {}
                 self.active_plan_id = ""
                 self.generation += 1
                 changed = True
+            else:
+                prev_translated = {}
 
             if delta:
                 for line in delta.splitlines():
@@ -1112,8 +1320,24 @@ class TranslatorState:
                         if res == "work":
                             new_work = True
 
+            if prev_translated:
+                for m in self.messages:
+                    old = prev_translated.get(m["id"])
+                    if old and old.get("source") == m.get("source") and m.get("status") == "pending":
+                        m["translation"] = old.get("translation", "")
+                        if old.get("structured_tr") is not None:
+                            m["structured_tr"] = old["structured_tr"]
+                        m["status"] = "done"
+
             if len(self.messages) > MAX_MESSAGES:
                 self._trim_messages_locked()
+
+            if next_sid:
+                self._save_current_session_locked()
+
+            if req_id > self.acked_req_id:
+                self.acked_req_id = req_id
+            self.switch_cond.notify_all()
 
             if changed:
                 self._notify_change_locked()
@@ -1180,17 +1404,19 @@ class TranslatorState:
                             images.append((idx, str(src.get("media_type") or "image/png"), str(src["data"])))
                 text = "\n".join(parts)
 
-            text = strip_internal_tags(text)
-            if text:
-                mid = f"u:{uuid or hashlib.md5(text.encode()).hexdigest()[:12]}"
-                if self._upsert_message_locked(mid, "user", "text", text, ts):
-                    outcome = "work"
-                else:
-                    outcome = outcome or "changed"
-            for idx, mtype, b64 in images:
-                mid = f"img:{uuid}:{idx}"
-                if self._upsert_image_locked(mid, "user", mtype, b64, ts):
-                    outcome = "work"
+            # 过滤 Claude 内部自动注入的非人类提示词（如上下文压缩续接），不再冒充用户发言
+            if not is_auto_user_row(row, text):
+                text = strip_internal_tags(text)
+                if text:
+                    mid = f"u:{uuid or hashlib.md5(text.encode()).hexdigest()[:12]}"
+                    if self._upsert_message_locked(mid, "user", "text", text, ts):
+                        outcome = "work"
+                    else:
+                        outcome = outcome or "changed"
+                for idx, mtype, b64 in images:
+                    mid = f"img:{uuid}:{idx}"
+                    if self._upsert_image_locked(mid, "user", mtype, b64, ts):
+                        outcome = "work"
         else:
             if not isinstance(content, list):
                 return ""
@@ -1326,21 +1552,40 @@ class TranslatorState:
             return False
         raw = block.get("content")
         text = ""
+        thumbs: list[str] = []
         if isinstance(raw, str):
             text = raw.strip()
         elif isinstance(raw, list):
-            text = "\n".join(
-                b.get("text", "") for b in raw if isinstance(b, dict) and b.get("type") == "text"
-            ).strip()
-        if not text:
-            return False
-        if len(text) > 500:
-            text = text[:500] + "\n..."
-        if self.messages[idx].get("tool_result") == text:
-            return False
-        self.messages[idx]["tool_result"] = text
-        self.messages[idx]["tool_is_error"] = bool(block.get("is_error"))
-        return True
+            parts = []
+            for b in raw:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text" and isinstance(b.get("text"), str):
+                    parts.append(b["text"])
+                elif bt == "image_thumb" and isinstance(b.get("uri"), str) and len(thumbs) < 6:
+                    thumbs.append(b["uri"])
+            text = "\n".join(parts).strip()
+
+        item = self.messages[idx]
+        changed = False
+        if text:
+            if len(text) > 500:
+                text = text[:500] + "\n..."
+            if item.get("tool_result") != text:
+                item["tool_result"] = text
+                item["tool_is_error"] = bool(block.get("is_error"))
+                changed = True
+        if thumbs and item.get("tool_thumbs") != thumbs:
+            item["tool_thumbs"] = thumbs
+            changed = True
+        if item.get("kind") == "subagent":
+            for key in ("structured", "structured_tr"):
+                st_obj = item.get(key)
+                if isinstance(st_obj, dict) and not st_obj.get("done"):
+                    st_obj["done"] = True
+                    changed = True
+        return changed
 
     def _upsert_image_locked(self, mid: str, role: str, media_type: str, b64: str, ts: str) -> bool:
         if mid in self.msg_index:
@@ -1373,6 +1618,7 @@ class TranslatorState:
             "image_mime": media_type,
             "tool_result": "",
             "tool_is_error": False,
+            "tool_thumbs": [],
             "structured": None,
             "structured_tr": None,
             "status": status,
@@ -1417,7 +1663,10 @@ class TranslatorState:
         if kind == "tool" and not translate_tool:
             status = "done"
             translation = source
-        elif kind not in ("wrap_up", "plan") and not needs_translation(source, self.target_en):
+        elif kind == "subagent" and not translate_tool:
+            status = "done"
+            translation = source
+        elif kind not in ("wrap_up", "plan", "subagent") and not needs_translation(source, self.target_en):
             status = "done"
             translation = source
         elif role == "user" and not self.translate_user:
@@ -1439,6 +1688,7 @@ class TranslatorState:
             "image_mime": "",
             "tool_result": "",
             "tool_is_error": False,
+            "tool_thumbs": [],
             "structured": structured,
             "structured_tr": None,
             "status": status,
@@ -1454,8 +1704,8 @@ class TranslatorState:
         with self.lock:
             if self.paused:
                 return None
-            # 优先级：最新正文、任务队列与选项卡片 > 工具与图片 > 思考过程
-            for preferred in ("text", "plan", "wrap_up", "tool", "image", "thinking"):
+            # 优先级：最新正文、任务队列、选项卡片与子代理 > 工具与图片 > 思考过程
+            for preferred in ("text", "plan", "wrap_up", "subagent", "tool", "image", "thinking"):
                 for item in reversed(self.messages):
                     if item["kind"] != preferred:
                         continue
@@ -1782,6 +2032,30 @@ class TranslatorState:
             self._update_item(gen, mid, translation=prefix + "\n".join(out_lines))
         return "\n".join(out_lines)
 
+    def _translate_subagent(self, gen: int, mid: str, structured: dict[str, Any]) -> None:
+        try:
+            desc = str(structured.get("desc") or "").strip()
+            tr_desc = (
+                self._translate_one_segment(
+                    desc,
+                    lambda p: self._update_item(
+                        gen, mid, structured_tr={**structured, "desc": p}
+                    ),
+                )
+                if desc
+                else ""
+            )
+            with self.lock:
+                self.engine_ready = True
+                idx = self.msg_index.get(mid)
+                latest_done = bool(((self.messages[idx].get("structured") or {}).get("done")) if idx is not None else structured.get("done"))
+            tr_obj = {**structured, "desc": tr_desc or desc, "done": latest_done}
+            self._update_item(gen, mid, translation=tr_obj["desc"], structured_tr=tr_obj, status="done", error="")
+        except Exception as exc:
+            with self.lock:
+                self.engine_ready = False
+            self._update_item(gen, mid, status="error", error=str(exc)[:180])
+
     def _translate_plan(self, gen: int, mid: str, structured: dict[str, Any]) -> None:
         raw_items = list(structured.get("items") or [])
         tr_obj: dict[str, Any] = {"intro": "", "items": []}
@@ -1977,6 +2251,8 @@ class TranslatorState:
                 self._translate_wrap_up(gen, mid, item["structured"])
             elif kind == "plan" and item.get("structured"):
                 self._translate_plan(gen, mid, item["structured"])
+            elif kind == "subagent" and item.get("structured"):
+                self._translate_subagent(gen, mid, item["structured"])
             elif kind == "image":
                 self._translate_image(gen, mid, item.get("image_b64") or "")
             else:
@@ -1993,7 +2269,7 @@ class TranslatorState:
             for m in self.messages:
                 if m["kind"] == "thinking" and not self.show_thinking:
                     continue
-                if m["kind"] == "tool" and not self.show_tools:
+                if m["kind"] == "tool" and not self.show_tools and not m.get("tool_thumbs"):
                     continue
                 if m["kind"] == "image" and not self.translate_images:
                     continue
@@ -2014,6 +2290,7 @@ class TranslatorState:
                 "engine_label": engine_label,
                 "engine_ready": self.engine_ready and not needs_key,
                 "needs_api_key": needs_key,
+                "loading": self.loading,
                 "target_lang": self.target_label,
                 "paused": self.paused,
                 "show_thinking": self.show_thinking,
@@ -2039,14 +2316,27 @@ class TranslatorState:
     def select_session(self, session_id: str) -> dict[str, Any]:
         sid = (session_id or "").strip()
         with self.lock:
+            self._save_current_session_locked()
             self.selected_session_id = sid
-            self.messages = []
-            self.msg_index = {}
-            self.active_plan_id = ""
-            self.generation += 1
-            self._notify_change_locked()
-        self._send_watcher_cmd({"session_id": sid})
-        time.sleep(0.18)
+            target_sid = sid or (self.sessions[0]["id"] if self.sessions else "")
+            self.last_req_id += 1
+            req_id = self.last_req_id
+            restored_offset = self._restore_session_locked(target_sid) if target_sid else 0
+            if restored_offset > 0:
+                # 命中内存快照：0ms 立即展示既有译文，后台增量续读新消息
+                self._notify_change_locked()
+                cmd = {"session_id": sid, "hint_session_id": target_sid, "offset": restored_offset, "req_id": req_id}
+                self._send_watcher_cmd(cmd)
+            else:
+                self.messages = []
+                self.msg_index = {}
+                self.active_plan_id = ""
+                self.active_offset = 0
+                self.loading = True
+                self.generation += 1
+                self._notify_change_locked()
+                self._send_watcher_cmd({"session_id": sid, "offset": 0, "req_id": req_id})
+                self.switch_cond.wait_for(lambda: self.acked_req_id >= req_id or self.stop_event.is_set(), timeout=1.2)
         return self.get_state()
 
     def set_options(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2098,14 +2388,15 @@ class TranslatorState:
     def clear_cache(self) -> dict[str, Any]:
         with self.lock:
             self.cache.clear()
+            self.session_cache.clear()
             self.generation += 1
             for m in self.messages:
-                if m["kind"] == "tool" and not m.get("translate_tool"):
+                if m["kind"] in ("tool", "subagent") and not m.get("translate_tool"):
                     m["status"] = "done"
                     m["translation"] = m["source"]
                 elif m["kind"] == "image":
                     continue
-                elif m["kind"] not in ("wrap_up", "plan") and not needs_translation(m["source"], self.target_en):
+                elif m["kind"] not in ("wrap_up", "plan", "subagent") and not needs_translation(m["source"], self.target_en):
                     m["status"] = "done"
                     m["translation"] = m["source"]
                 elif (

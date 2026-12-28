@@ -52,6 +52,9 @@ const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
 const engineBadge = document.getElementById("engineBadge");
 const feed = document.getElementById("feed");
+const planDock = document.getElementById("planDock");
+const lightbox = document.getElementById("lightbox");
+const lightboxImg = document.getElementById("lightboxImg");
 const jumpBottomBtn = document.getElementById("jumpBottomBtn");
 const resizeRight = document.getElementById("resizeRight");
 const resizeBottom = document.getElementById("resizeBottom");
@@ -65,7 +68,20 @@ let lastRenderKey = "";
 let currentState = null;
 let floatWidth = 560;
 let floatHeight = 680;
+let planDockCollapsed = false;
 const expandedFolds = new Set();
+
+function openLightbox(src) {
+  if (!src || !lightbox || !lightboxImg) return;
+  lightboxImg.src = src;
+  lightbox.classList.remove("hidden");
+}
+
+function closeLightbox() {
+  if (!lightbox || !lightboxImg) return;
+  lightbox.classList.add("hidden");
+  lightboxImg.src = "";
+}
 
 function persistUiState() {
   if (isStandalone) return;
@@ -409,12 +425,54 @@ function syncSessionSelect(state) {
   sessionSelect.value = selected;
 }
 
-function renderPlanCard(m) {
+function renderPlanCard(m, { docked = false } = {}) {
   const card = document.createElement("section");
-  card.className = "plan-card";
+  card.className = docked ? "plan-card is-docked" : "plan-card";
 
   const orig = m.structured || {};
   const tr = m.structured_tr || {};
+  const origItems = Array.isArray(orig.items) ? orig.items : [];
+  const trItems = Array.isArray(tr.items) ? tr.items : [];
+  const count = Math.max(origItems.length, trItems.length);
+  const doneCount = origItems.filter(it => it && it.status === "completed").length;
+
+  if (docked) {
+    const head = document.createElement("div");
+    head.className = "plan-dock-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "plan-dock-title";
+    const activeItem = trItems.find((it, idx) => (origItems[idx]?.status || it?.status) === "in_progress")
+      || origItems.find(it => it?.status === "in_progress");
+    const badge = document.createElement("span");
+    badge.className = "plan-progress-pill";
+    badge.textContent = `${doneCount}/${count}`;
+    titleWrap.appendChild(badge);
+    const label = document.createElement("span");
+    label.className = "plan-dock-summary";
+    label.textContent = planDockCollapsed && activeItem?.content
+      ? activeItem.content
+      : (doneCount === count && count > 0 ? "当前任务队列已全部完成" : "当前任务队列");
+    titleWrap.appendChild(label);
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "plan-dock-toggle";
+    toggleBtn.textContent = planDockCollapsed ? "展开" : "收起";
+    toggleBtn.addEventListener("click", () => {
+      planDockCollapsed = !planDockCollapsed;
+      lastRenderKey = "";
+      if (currentState) render(currentState);
+    });
+
+    head.appendChild(titleWrap);
+    head.appendChild(toggleBtn);
+    card.appendChild(head);
+    if (planDockCollapsed) {
+      return card;
+    }
+  }
+
   const introText = tr.intro || orig.intro || "";
   if (introText) {
     const introEl = document.createElement("div");
@@ -423,9 +481,6 @@ function renderPlanCard(m) {
     card.appendChild(introEl);
   }
 
-  const origItems = Array.isArray(orig.items) ? orig.items : [];
-  const trItems = Array.isArray(tr.items) ? tr.items : [];
-  const count = Math.max(origItems.length, trItems.length);
   if (count > 0) {
     const list = document.createElement("ul");
     list.className = "plan-list";
@@ -482,6 +537,78 @@ function renderPlanCard(m) {
   }
 
   return card;
+}
+
+function renderSubagentCard(m) {
+  const card = document.createElement("article");
+  card.className = "subagent-card";
+
+  const orig = m.structured || {};
+  const tr = m.structured_tr || {};
+  const done = Boolean(orig.done || tr.done || m.tool_result);
+  const kindLabel = orig.kind_label || "子代理";
+  const badgeTxt = orig.badge || "";
+  const descTxt = tr.desc || m.translation || orig.desc || m.source || "";
+
+  const details = document.createElement("details");
+  details.className = "fold";
+  details.open = expandedFolds.has(m.id);
+  details.addEventListener("toggle", () => {
+    if (details.open) expandedFolds.add(m.id);
+    else expandedFolds.delete(m.id);
+  });
+
+  const summary = document.createElement("summary");
+  const titleBox = document.createElement("span");
+  titleBox.className = "subagent-head";
+
+  const dot = document.createElement("span");
+  dot.className = `subagent-dot${done ? " is-done" : " is-running"}`;
+  dot.setAttribute("aria-hidden", "true");
+  titleBox.appendChild(dot);
+
+  const pill = document.createElement("span");
+  pill.className = "subagent-pill";
+  pill.textContent = badgeTxt ? `${kindLabel} · ${badgeTxt}` : kindLabel;
+  titleBox.appendChild(pill);
+
+  const desc = document.createElement("span");
+  desc.className = "subagent-desc";
+  desc.textContent = descTxt;
+  titleBox.appendChild(desc);
+
+  const meta = document.createElement("span");
+  meta.className = "turn-meta";
+  meta.textContent = done ? "已完成" : "运行中";
+
+  summary.appendChild(titleBox);
+  summary.appendChild(meta);
+  details.appendChild(summary);
+
+  const body = document.createElement("div");
+  body.className = "fold-body";
+  appendMessageBody(body, m);
+  details.appendChild(body);
+  card.appendChild(details);
+  return card;
+}
+
+function renderThumbStrip(thumbs) {
+  const strip = document.createElement("div");
+  strip.className = "thumb-strip";
+  for (const uri of thumbs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "thumb-item";
+    btn.title = "点击放大预览";
+    const img = document.createElement("img");
+    img.src = uri;
+    img.alt = "会话加载图片缩略图";
+    btn.appendChild(img);
+    btn.addEventListener("click", () => openLightbox(uri));
+    strip.appendChild(btn);
+  }
+  return strip;
 }
 
 function renderWrapUpCard(m) {
@@ -587,6 +714,10 @@ function appendMessageBody(target, m) {
     target.appendChild(srcBox);
   }
 
+  if (Array.isArray(m.tool_thumbs) && m.tool_thumbs.length) {
+    target.appendChild(renderThumbStrip(m.tool_thumbs));
+  }
+
   if (m.tool_result) {
     const resBox = document.createElement("div");
     resBox.className = `tool-result${m.tool_is_error ? " is-error" : ""}`;
@@ -621,6 +752,9 @@ function render(state) {
   } else if (state.error) {
     statusDot.classList.add("err");
     statusText.textContent = state.error;
+  } else if (state.loading) {
+    statusDot.classList.add("busy");
+    statusText.textContent = "正在同步会话内容…";
   } else if (state.paused) {
     statusText.textContent = "已暂停翻译";
   } else if (state.has_active_jobs) {
@@ -635,9 +769,13 @@ function render(state) {
 
   const renderKey = JSON.stringify({
     showSource,
+    planDockCollapsed,
+    loading: Boolean(state.loading),
+    show_tools: Boolean(state.show_tools),
     needs_api_key: state.needs_api_key,
     messages: (state.messages || []).map(m => [
-      m.id, m.status, m.translation, m.source, m.error, m.tool_result, m.structured, m.structured_tr,
+      m.id, m.status, m.translation, m.source, m.error, m.tool_result,
+      (m.tool_thumbs || []).length, m.structured, m.structured_tr,
     ]),
   });
   if (renderKey === lastRenderKey) return;
@@ -645,6 +783,10 @@ function render(state) {
 
   const prevScrollTop = feed.scrollTop;
   feed.textContent = "";
+  if (planDock) {
+    planDock.textContent = "";
+    planDock.classList.add("hidden");
+  }
 
   if (state.needs_api_key) {
     const banner = document.createElement("div");
@@ -657,19 +799,58 @@ function render(state) {
   if (!msgs.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = "尚未检测到 Work / Code 会话内容。\n发送消息后，正文、选项卡片、思考过程与图片文字会实时以 Claude 同款排版呈现在这里。";
+    empty.textContent = state.loading
+      ? "正在同步当前会话内容，请稍候…"
+      : "尚未检测到 Work / Code 会话内容。\n发送消息后，正文、选项卡片、任务队列与图片文字会实时以 Claude 同款排版呈现在这里。";
     feed.appendChild(empty);
     return;
   }
 
+  // 提取最新一条任务队列卡片，始终固定吸附在浮窗最底部（置尾）
+  let latestPlan = null;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].kind === "plan") {
+      latestPlan = msgs[i];
+      break;
+    }
+  }
+  if (latestPlan && planDock) {
+    planDock.appendChild(renderPlanCard(latestPlan, { docked: true }));
+    planDock.classList.remove("hidden");
+  }
+
   for (const m of msgs) {
     if (m.kind === "plan") {
-      feed.appendChild(renderPlanCard(m));
+      // 最新队列已置尾固定在底部，历史旧队列不再在滚动流中重复刷屏
+      continue;
+    }
+
+    if (m.kind === "subagent") {
+      feed.appendChild(renderSubagentCard(m));
       continue;
     }
 
     if (m.kind === "wrap_up") {
       feed.appendChild(renderWrapUpCard(m));
+      continue;
+    }
+
+    if (m.kind === "tool" && !state.show_tools && Array.isArray(m.tool_thumbs) && m.tool_thumbs.length) {
+      // 工具栏关闭时，仍将工具加载的资源/预览图片以紧凑缩略条呈现
+      const mediaCard = document.createElement("article");
+      mediaCard.className = "media-strip-card";
+      const mhead = document.createElement("div");
+      mhead.className = "media-strip-head";
+      const mtitle = document.createElement("span");
+      mtitle.textContent = m.title || "资源图片预览";
+      const mtime = document.createElement("span");
+      mtime.className = "turn-meta";
+      mtime.textContent = formatTime(m.timestamp);
+      mhead.appendChild(mtitle);
+      mhead.appendChild(mtime);
+      mediaCard.appendChild(mhead);
+      mediaCard.appendChild(renderThumbStrip(m.tool_thumbs));
+      feed.appendChild(mediaCard);
       continue;
     }
 
@@ -814,7 +995,7 @@ async function pollOnce() {
   try {
     const state = await callTool("translator_get_state", {});
     render(state);
-    schedulePoll(state.has_active_jobs ? 150 : 450);
+    schedulePoll(state.has_active_jobs || state.loading ? 120 : 280);
   } catch (err) {
     statusDot.className = "status-dot err";
     statusText.textContent = err.message || "插件服务未响应";
@@ -895,8 +1076,15 @@ sessionSelect.addEventListener("change", async () => {
     autoStick = true;
     const state = await callTool("translator_select_session", { session_id: sessionSelect.value });
     render(state);
-    schedulePoll(150);
+    schedulePoll(100);
   } catch {}
+});
+
+if (lightbox) {
+  lightbox.addEventListener("click", closeLightbox);
+}
+window.addEventListener("keydown", ev => {
+  if (ev.key === "Escape") closeLightbox();
 });
 
 toggleSourceBtn.addEventListener("click", () => {
