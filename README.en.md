@@ -6,6 +6,12 @@ It watches active coding session `.jsonl` transcripts through a persistent strea
 
 [中文文档](README.md) · [AGENTS.md / Skills / MCP Sync Guide](docs/sync-agents-skills-mcp.md) · [CLAUDE.md Template](docs/claude-md-template.md) · [Cross-Platform Input Translation Guide](docs/input-translation-guide.md) · [Marketplace Submission Guide](docs/marketplace-submission.md)
 
+## Motivation
+
+Many non-English developers using Claude-Cage prefer to keep Claude Desktop's UI and conversation history strictly in English—both as a conservative personal precaution (keeping session language consistent with an English environment to minimize concerns around session-level review) and for consistent technical terminology.
+
+Reading long architectural discussions or writing nuanced requirements purely in English slows down daily engineering work, while copying back and forth breaks flow and screen-OCR tools suffer from window occlusion, broken Markdown, and high memory usage. This project moves translation completely to the host side: you read 1:1 Markdown translations in a floating panel while the Claude session stays clean, natural English and unaware of the plugin.
+
 ## Highlights
 
 - **Zero OCR / Zero Screen Capture**: Reads local `.jsonl` session deltas directly—immune to window occlusion and display scaling issues.
