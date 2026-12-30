@@ -35,7 +35,7 @@ Local discovery checks four loopback ports on request. You can use Ollama, LM St
 
 **Upgrading from 0.3.0 to 0.6.2** requires entering a trusted HTTPS endpoint, model and key separately for each cloud protocol. Shared 0.3.0 credentials are ignored. Direct requests bypass system proxies and reject redirects. Cloud translation sends selected text, including enabled reasoning, tool summaries and OCR text, to that endpoint. Use a trusted offline service for sensitive sessions. See the [plugin guide](plugins/live-translator/README.md).
 
-Use the control at the top of the timeline to load earlier messages. The Tools switch hides tool previews, plans, option cards and subagents together. Desktop progress updates remain visible. Only text written to the session log can be mirrored.
+Use the control at the top of the timeline to load earlier messages. The Queue switch defaults to on. Tools controls tool previews and subagents independently. Closing choices appear after each reply by default. Desktop progress updates remain visible. Only text written to the session log can be mirrored.
 
 ### Version 0.6.2
 
@@ -45,7 +45,7 @@ Reload the plugin and reopen its panel after updating. Switching services respec
 
 Cloud translation starts paused. Check the service hostname and enabled content types before authorizing the current session. Switching sessions, changing the translation scope or restarting requires fresh approval. Hiding the panel pauses cloud translation. A connection loss expires approval after five seconds without polling.
 
-The timeline shows up to 80 records per page and updates changed rows during translation. With Tools off, summaries and questions can still appear as plain text. The plugin follows the log, so desktop-only elements and unsaved output are outside its scope. Image OCR defaults to off and needs the system Tesseract CLI with English data. User images require both image and user translation. The installer validates a staged copy and keeps a backup of an existing installation.
+The timeline shows up to 80 records per page and updates changed rows during translation. With Tools off, closing cards still show summaries, questions and choices by default. The plugin follows the log, so desktop-only elements and unsaved output are outside its scope. Image OCR defaults to off and needs the system Tesseract CLI with English data. User images require both image and user translation. The installer validates a staged copy and keeps a backup of an existing installation.
 
 ## Validation & Tests
 

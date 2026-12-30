@@ -44,6 +44,7 @@ window.addEventListener("message", event => {
 const sessionSelect = document.getElementById("sessionSelect");
 const toggleSourceBtn = document.getElementById("toggleSourceBtn");
 const toggleThinkingBtn = document.getElementById("toggleThinkingBtn");
+const togglePlanBtn = document.getElementById("togglePlanBtn");
 const toggleToolsBtn = document.getElementById("toggleToolsBtn");
 const togglePauseBtn = document.getElementById("togglePauseBtn");
 const clearBtn = document.getElementById("clearBtn");
@@ -85,7 +86,7 @@ function pauseCloud() {
   }
 }
 window.addEventListener("pagehide", pauseCloud);
-const toolKinds = new Set(["tool", "plan", "wrap_up", "subagent"]);
+const toolKinds = new Set(["tool", "subagent"]);
 const expandedFolds = new Set();
 
 function isImagePreview(uri) {
@@ -834,6 +835,8 @@ function render(state) {
 
   toggleSourceBtn.classList.toggle("active", showSource);
   toggleThinkingBtn.classList.toggle("active", Boolean(state.show_thinking));
+  togglePlanBtn.classList.toggle("active", Boolean(state.show_plan));
+  togglePlanBtn.setAttribute("aria-pressed", String(Boolean(state.show_plan)));
   toggleToolsBtn.classList.toggle("active", Boolean(state.show_tools));
   toggleToolsBtn.setAttribute("aria-pressed", String(Boolean(state.show_tools)));
   toggleThinkingBtn.setAttribute("aria-pressed", String(Boolean(state.show_thinking)));
@@ -845,7 +848,7 @@ function render(state) {
   const notice = document.getElementById("cloudNotice");
   notice.hidden = !cloud || !state.paused || !state.cloud_host;
   if (!notice.hidden) {
-    const parts = ["正文", state.show_summary && "总结及提问", state.show_thinking && "思考", state.show_tools && "工具说明、任务及选项",
+    const parts = ["正文", state.show_summary && "总结及提问", state.show_thinking && "思考", state.show_tools && "工具说明", state.show_plan && "任务队列", (state.show_summary || state.show_tools) && "收尾选项",
       state.translate_user && "你的提问", state.translate_images && "图片识别文字"].filter(Boolean);
     const session = state.active_session;
     notice.textContent = `接收方 ${state.cloud_host} · ${session?.title || session?.project || "等待选择"} · ${session?.id?.slice(0, 8) || ""}。授权后会发送已加载历史、后续翻页和新增内容中的${parts.join("、")}。切换会话需重新授权。`;
@@ -896,6 +899,7 @@ function render(state) {
     error: state.error,
     session: state.active_session?.id,
     show_tools: Boolean(state.show_tools),
+    show_plan: Boolean(state.show_plan),
     needs_api_key: state.needs_api_key,
     before: state.before,
     anchor: state.anchor,
@@ -947,8 +951,8 @@ function render(state) {
   }
 
   // 提取最新一条任务队列卡片，始终固定吸附在浮窗最底部（置尾）
-  let latestPlan = state.show_tools ? state.current_plan : null;
-  for (let i = msgs.length - 1; !latestPlan && i >= 0; i--) {
+  let latestPlan = state.show_plan ? state.current_plan : null;
+  for (let i = msgs.length - 1; state.show_plan && !latestPlan && i >= 0; i--) {
     if (msgs[i].kind === "plan") {
       latestPlan = msgs[i];
       break;
@@ -1337,7 +1341,7 @@ toggleSourceBtn.addEventListener("click", () => {
 async function toggleScope(key) {
   if (changingScope || !currentState) return;
   changingScope = true;
-  toggleToolsBtn.disabled = toggleThinkingBtn.disabled = togglePauseBtn.disabled = true;
+  togglePlanBtn.disabled = toggleToolsBtn.disabled = toggleThinkingBtn.disabled = togglePauseBtn.disabled = true;
   try {
     const state = await callTool("translator_set_options", { [key]: !currentState[key], anchor: pageAnchor });
     changingScope = false;
@@ -1347,12 +1351,13 @@ async function toggleScope(key) {
     forceRefresh = true;
   } finally {
     changingScope = false;
-    toggleToolsBtn.disabled = toggleThinkingBtn.disabled = false;
+    togglePlanBtn.disabled = toggleToolsBtn.disabled = toggleThinkingBtn.disabled = false;
     if (currentState) render(currentState);
   }
 }
 
 toggleThinkingBtn.addEventListener("click", () => toggleScope("show_thinking"));
+togglePlanBtn.addEventListener("click", () => toggleScope("show_plan"));
 toggleToolsBtn.addEventListener("click", () => toggleScope("show_tools"));
 
 togglePauseBtn.addEventListener("click", async () => {

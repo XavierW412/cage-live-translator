@@ -28,7 +28,7 @@ LOCAL_HOST = "127.0.0.1"
 LOCAL_PORT = 18765
 LOCAL_MODEL = "hy-mt2"
 MAX_MESSAGES = 120
-TOOL_KINDS = frozenset(("tool", "plan", "wrap_up", "subagent"))
+TOOL_KINDS = frozenset(("tool", "subagent"))
 MAX_CACHE = 800
 MAX_SSE_LINE = 64 * 1024
 MAX_SSE_BYTES = 2 * 1024 * 1024
@@ -90,7 +90,8 @@ TOOLS: list[dict[str, Any]] = [
                 "cloud_session": {"type": "string", "description": "Visible session approved for cloud translation."},
                 "paused": {"type": "boolean", "description": "Pause or resume background translation."},
                 "show_thinking": {"type": "boolean", "description": "Show and translate reasoning blocks."},
-                "show_tools": {"type": "boolean", "description": "Show tool activity and option cards."},
+                "show_tools": {"type": "boolean", "description": "Show tool activity."},
+                "show_plan": {"type": "boolean", "description": "Show and translate the task queue."},
                 "translate_images": {"type": "boolean", "description": "Extract and translate text inside images."},
                 "translate_user": {"type": "boolean", "description": "Also translate user messages."},
                 "retry_errors": {"type": "boolean", "description": "Retry failed translation items."},
@@ -977,17 +978,27 @@ def format_tool_use(name: str, inp: Any) -> tuple[str, str, str, bool, dict[str,
     # 1. Claude Desktop 专用回合收尾与 A/B/C 交互选项卡片 (mcp__ccd_turn__wrap_up)
     if lname in ("wrap_up", "mcp__ccd_turn__wrap_up"):
         recap = str(inp.get("recap") or "").strip()
-        ask = str(inp.get("ask") or "").strip()
-        raw_actions = inp.get("actions") or []
+        ask = str(inp.get("ask") or inp.get("question") or "").strip()
+        steps = inp.get("steps") or []
+        raw_actions = inp.get("actions") or inp.get("options") or steps
         actions = []
         for idx, act in enumerate(raw_actions[:26] if isinstance(raw_actions, list) else []):
+            if isinstance(act, str):
+                act = {"label": act}
             if not isinstance(act, dict):
                 continue
             letter = chr(ord("A") + idx)
-            label = str(act.get("label") or act.get("title") or act.get("name") or "").strip()
+            number = act.get("number") or act.get("step")
+            if isinstance(number, (int, str)) and str(number).isdigit():
+                letter = str(number)
+            elif raw_actions is steps:
+                letter = str(idx + 1)
+            label = str(act.get("label") or act.get("title") or act.get("name") or act.get("text") or act.get("content") or "").strip()
             desc = str(
                 act.get("description") or act.get("line") or act.get("detail") or act.get("subtitle") or ""
             ).strip()
+            if act.get("needsApproval") or act.get("needs_approval"):
+                desc = " · ".join(filter(None, [desc, "Needs your OK"]))
             recommended = bool(act.get("recommended") or act.get("isRecommended") or act.get("default"))
             actions.append({"letter": letter, "label": label, "desc": desc, "recommended": recommended})
         structured = {"recap": recap, "ask": ask, "actions": actions}
@@ -1301,6 +1312,7 @@ class TranslatorState:
         self.target_label, self.target_en = normalize_lang_label(os.environ.get("LIVE_TRANS_TARGET_LANG") or "简体中文")
         self.translate_user = env_bool("LIVE_TRANS_TRANSLATE_USER", False)
         self.show_thinking = env_bool("LIVE_TRANS_TRANSLATE_THINKING", True)
+        self.show_plan = env_bool("LIVE_TRANS_SHOW_PLAN", True)
         self.show_tools = env_bool("LIVE_TRANS_SHOW_TOOLS", False)
         self.translate_images = env_bool("LIVE_TRANS_TRANSLATE_IMAGES", False)
         self.paused = False
@@ -2006,18 +2018,6 @@ class TranslatorState:
                                                 and isinstance(q.get("question"), str) and q["question"].strip())
                             if plain and self._upsert_message_locked("summary:" + mid, "assistant", "summary", plain, ts):
                                 outcome = "work"
-                    if kind == "wrap_up" and structured and self.show_summary:
-                        parts = []
-                        for field in ("recap", "ask"):
-                            value = structured.get(field)
-                            if value and value not in parts and not any(
-                                m["kind"] == "text" and m["source"].strip() == value for m in self.messages[-8:]
-                            ):
-                                parts.append(value)
-                        if parts and self._upsert_message_locked(
-                            "summary:" + mid, "assistant", "summary", "\n\n".join(parts), ts
-                        ):
-                            outcome = "work"
                     if self._upsert_message_locked(
                         mid,
                         "assistant",
@@ -2230,13 +2230,7 @@ class TranslatorState:
         elif kind not in ("wrap_up", "plan", "subagent") and not needs_translation(source, self.target_en):
             status = "done"
             translation = source
-        elif kind == "summary" and self.show_tools:
-            status = "skipped"
-        elif role == "user" and not self.translate_user:
-            status = "skipped"
-        elif kind == "thinking" and not self.show_thinking:
-            status = "skipped"
-        elif kind in TOOL_KINDS and not self.show_tools:
+        elif self._hidden_locked({"kind": kind, "role": role}):
             status = "skipped"
 
         existing_idx = self.msg_index.get(mid)
@@ -3073,20 +3067,33 @@ class TranslatorState:
                     else:
                         has_active_jobs = True
             more = False
-            if window and anchor and anchor not in self.msg_index:
+            # Desktop 可能先写收尾工具再写正文。分页前按真实用户消息划分回合，保留日志索引供增量更新。
+            timeline = []
+            closing = []
+            for message in self.messages:
+                if message["role"] == "user" and closing:
+                    timeline.extend(closing)
+                    closing.clear()
+                if message["kind"] == "wrap_up":
+                    closing.append(message)
+                else:
+                    timeline.append(message)
+            timeline.extend(closing)
+            positions = {m["id"]: i for i, m in enumerate(timeline)} if window and anchor else {}
+            if window and anchor and anchor not in positions:
                 requested_anchor = anchor
                 # 窗口边界被清理时，优先保留上一页末尾仍存在的正文。
                 anchor = ""
                 if prior and prior[1] == requested_anchor and prior[2] == (self.active_session or {}).get("id"):
                     for mid in reversed(prior[3]):
-                        if mid in self.msg_index:
-                            at = self.msg_index[mid] + 1
-                            if at < len(self.messages):
-                                anchor = self.messages[at]["id"]
+                        if mid in positions:
+                            at = positions[mid] + 1
+                            if at < len(timeline):
+                                anchor = timeline[at]["id"]
                             break
-            stop = self.msg_index.get(anchor, len(self.messages)) if window else len(self.messages)
+            stop = positions.get(anchor, len(timeline)) if window else len(timeline)
             for index in range(stop - 1, -1, -1):
-                m = self.messages[index]
+                m = timeline[index]
                 if m["role"] != "user" and self._hidden_locked(m):
                     continue
                 if m["kind"] == "image" and self._hidden_locked(m):
@@ -3113,7 +3120,7 @@ class TranslatorState:
                             "base": revision, "more": more, "anchor": anchor}
                 self.last_window = (self.revision, anchor, sid, copy.deepcopy(rows))
 
-            if window and self.show_tools and self.active_plan_id in self.msg_index:
+            if window and self.show_plan and self.active_plan_id in self.msg_index:
                 plan = self.messages[self.msg_index[self.active_plan_id]]
                 page["current_plan"] = {k: v for k, v in plan.items() if not k.startswith("_") and k != "translate_tool"}
 
@@ -3151,6 +3158,7 @@ class TranslatorState:
                 "show_thinking": self.show_thinking,
                 "show_summary": self.show_summary,
                 "show_tools": self.show_tools,
+                "show_plan": self.show_plan,
                 "translate_images": self.translate_images,
                 "translate_user": self.translate_user,
                 "selected_session_id": self.selected_session_id,
@@ -3213,6 +3221,8 @@ class TranslatorState:
             (item["role"] == "user" and not self.translate_user)
             or (item["kind"] == "summary" and self.show_tools)
             or (item["kind"] == "thinking" and not self.show_thinking)
+            or (item["kind"] == "plan" and not self.show_plan)
+            or (item["kind"] == "wrap_up" and not (self.show_summary or self.show_tools))
             or (item["kind"] in TOOL_KINDS and not self.show_tools)
             or (item["kind"] == "image" and not self.translate_images)
         )
@@ -3232,7 +3242,7 @@ class TranslatorState:
             self.revision += 1
             image_changed = any(k in args and args[k] != getattr(self, k) for k in ("translate_user", "translate_images"))
             if any(
-                k in args and args[k] != getattr(self, k) for k in ("show_tools", "show_thinking", "translate_user", "translate_images")
+                k in args and args[k] != getattr(self, k) for k in ("show_tools", "show_plan", "show_thinking", "translate_user", "translate_images")
             ):
                 self.cloud_scope = os.urandom(16).hex()
                 if self.cloud_guarded:
@@ -3252,7 +3262,7 @@ class TranslatorState:
             if args.get("paused") is False:
                 self.manual_pause = False
             tools_changed = "show_tools" in args and args["show_tools"] != self.show_tools
-            for key in ("paused", "show_thinking", "show_tools", "translate_images", "translate_user"):
+            for key in ("paused", "show_thinking", "show_tools", "show_plan", "translate_images", "translate_user"):
                 if key in args and getattr(self, key) != args[key]:
                     setattr(self, key, args[key])
                     trigger = True
@@ -3320,11 +3330,7 @@ class TranslatorState:
             elif m["kind"] not in ("wrap_up", "plan", "subagent") and not needs_translation(m["source"], self.target_en):
                 m["status"] = "done"
                 m["translation"] = m["source"]
-            elif (
-                (m["role"] == "user" and not self.translate_user)
-                or (m["kind"] == "thinking" and not self.show_thinking)
-                or (m["kind"] in TOOL_KINDS and not self.show_tools)
-            ):
+            elif self._hidden_locked(m):
                 m["status"] = "skipped"
                 m["translation"] = ""
                 m["structured_tr"] = None

@@ -121,16 +121,24 @@
       },
       {
         "id": "show-tools",
-        "title": "显示工具调用链与选项卡片",
-        "description": "关闭后隐藏工具、结果缩略图、任务队列、子代理和选项卡，并停止翻译这些内容。",
+        "title": "显示工具调用与子代理",
+        "description": "关闭后隐藏工具、结果缩略图和子代理，并停止翻译这些内容。",
         "type": "boolean",
         "env": "LIVE_TRANS_SHOW_TOOLS",
         "default": "false"
       },
       {
+        "id": "show-plan",
+        "title": "显示任务队列",
+        "description": "独立显示并翻译当前任务队列。",
+        "type": "boolean",
+        "env": "LIVE_TRANS_SHOW_PLAN",
+        "default": "true"
+      },
+      {
         "id": "keep-summary",
-        "title": "工具关闭时保留总结和提问",
-        "description": "显示并翻译收尾总结、收尾提问和独立提问的正文，不包含操作选项。",
+        "title": "工具关闭时保留总结、提问和选项",
+        "description": "显示并翻译收尾总结、收尾提问、后续选项和独立提问的正文。",
         "type": "boolean",
         "env": "LIVE_TRANS_SUMMARY",
         "default": "true"

@@ -38,7 +38,7 @@ function panel() {
   };
   runInNewContext(code.slice(0, code.lastIndexOf("setupResizeHandle();")) + '\n' + [
     'serviceInfo = {native:"local",providers:{},presets:[]};',
-    'globalThis.ui = {runServiceAction, restoreService, closeSettings, appendMessageBody,',
+    'globalThis.ui = {runServiceAction, restoreService, closeSettings, appendMessageBody, renderWrapUpCard,',
     'mock(fn) { rpcRequest = fn; },',
     'save(value) { savedService = value; return persistUiState(true); },',
     'position(id) { pageAnchor = id; },',
@@ -141,4 +141,15 @@ test("只手填模型别名、地址留空时，发现本地服务后仍使用�
   await ui.runServiceAction("discover");
   assert.equal(ui.field("model").value, "custom-alias");
   assert.equal(ui.field("endpoint").value, "http://127.0.0.1:11434/v1");
+});
+
+test("收尾步骤显示编号、译文和尚未译完的选项", () => {
+  const ui = panel();
+  const card = ui.renderWrapUpCard({
+    status: "streaming",
+    structured: { actions: [{ letter: "2", label: "Prepare" }, { letter: "3", label: "Review" }] },
+    structured_tr: { actions: [{ label: "准备", desc: "需要批准" }] },
+  });
+  const text = node => node.textContent + (node.children || []).map(text).join("");
+  assert.equal(text(card), "2准备需要批准3Review");
 });

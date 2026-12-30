@@ -232,15 +232,18 @@ class LiveTranslatorTests(unittest.TestCase):
             },
         })
 
-        # 关闭时连队列也应隐藏，重新开启后才翻译和显示。
+        # 队列默认独立显示，关闭队列后暂停翻译，打开工具也不能绕过队列设置。
+        self.assertEqual(st.get_state()["messages"][0]["status"], "pending")
+        st.set_options({"show_plan": False, "show_tools": True})
         self.assertEqual(st.get_state()["messages"], [])
         self.assertIsNone(st._next_pending_job())
-        st.set_options({"show_tools": True})
+        st.set_options({"show_plan": True, "show_tools": False})
         vis = st.get_state()["messages"]
         self.assertEqual(len(vis), 1)
         self.assertEqual(vis[0]["kind"], "plan")
 
         # 翻译卡片
+        self.assertEqual(st._next_pending_job()[1:], ("t:tu_plan_1", "plan"))
         st._translate_plan(st.generation, vis[0]["id"], vis[0]["structured"])
         # 增量 advance 与 done/start 推进，应原地同步状态且保留译文
         st._append_jsonl_row_locked({
@@ -454,7 +457,7 @@ class SessionFidelityTests(unittest.TestCase):
     def test_tool_switch_hides_all_cards_and_keeps_text_job(self):
         st = make_isolated_state()
         st.set_options({"show_tools": True})
-        for kind in server.TOOL_KINDS:
+        for kind in ("tool", "subagent"):
             st._upsert_message_locked(kind, "assistant", kind, "Visible card", "", translate_tool=True)
         st._upsert_message_locked("answer", "assistant", "text", "Visible answer", "")
         gen, mid, _ = st._next_pending_job()
@@ -464,7 +467,7 @@ class SessionFidelityTests(unittest.TestCase):
         st._update_item(gen, mid, translation="译文", status="done")
         self.assertIsNone(st._next_pending_job())
         self.assertEqual(st.get_state()["messages"][0]["translation"], "译文")
-        self.assertEqual(len(st.set_options({"show_tools": True})["messages"]), 5)
+        self.assertEqual(len(st.set_options({"show_tools": True})["messages"]), 3)
 
     def test_history_is_scoped_ordered_and_cached(self):
         st = make_isolated_state()
@@ -873,12 +876,41 @@ class ReleaseTests(unittest.TestCase):
             with path.open("rb") as f:
                 self.assertNotEqual(old, ns["file_guard"](f, path.stat().st_size))
 
+    def test_desktop_closing_steps_follow_reply_with_tools_off(self):
+        st = make_isolated_state()
+        st.show_tools = False
+        st._append_jsonl_row_locked({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "mcp__ccd_turn__wrap_up", "id": "end", "input": {
+                "recap": "Ready", "ask": "Continue?", "steps": [
+                    {"number": 2, "text": "Prepare tasks"},
+                    {"number": 3, "title": "Review tasks", "needsApproval": True},
+                ]}},
+            {"type": "text", "text": "First reply"}]}})
+        st._append_jsonl_row_locked({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "end", "content": "ok"}]}})
+        st._append_jsonl_row_locked({"type": "assistant", "message": {"content": "Last paragraph"}})
+        st._append_jsonl_row_locked({"type": "user", "message": {"content": "Next turn"}})
+        st._append_jsonl_row_locked({"type": "assistant", "message": {"content": "New reply"}})
+        rows = st.get_state(window=True)["messages"]
+        self.assertEqual([m["kind"] for m in rows], ["text", "text", "wrap_up", "text", "text"])
+        self.assertEqual([m["source"] for m in st.get_state(window=True, anchor="t:end")["messages"]],
+                         ["First reply", "Last paragraph"])
+        card = rows[2]
+        self.assertEqual(card["status"], "pending")
+        st._translate_one_segment = lambda txt, cb: "译" + txt if txt else ""
+        st._translate_wrap_up(st.generation, card["id"], card["structured"])
+        translated = st.set_options({"show_tools": True})["messages"][2]["structured_tr"]
+        self.assertEqual([a["letter"] for a in translated["actions"]], ["2", "3"])
+        self.assertEqual([a["label"] for a in translated["actions"]], ["译Prepare tasks", "译Review tasks"])
+        self.assertEqual(translated["actions"][1]["desc"], "译Needs your OK")
+        self.assertEqual(st.set_options({"show_tools": False})["messages"][2]["structured_tr"], translated)
+
     def test_plain_recap_and_image_gate(self):
         st = make_isolated_state()
         st._append_jsonl_row_locked({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "wrap_up", "id": "w", "input": {"recap": "Summary", "ask": "Continue?"}}]}})
         rows = st.get_state()["messages"]
-        self.assertEqual([m["kind"] for m in rows], ["text"])
+        self.assertEqual([m["kind"] for m in rows], ["wrap_up"])
         self.assertIn("Continue?", rows[0]["source"])
         self.assertEqual([m["kind"] for m in st.set_options({"show_tools": True})["messages"]], ["wrap_up"])
         st.translate_images = False
@@ -945,7 +977,9 @@ class ReleaseTests(unittest.TestCase):
         for i in range(110):
             st._upsert_message_locked(str(i), "assistant", "text", "Sample", "")
         self.assertEqual(st.get_state(window=True)["current_plan"]["id"], "p")
-        self.assertIsNone(st.set_options({"show_tools": False}, window=True).get("current_plan"))
+        self.assertEqual(st.set_options({"show_tools": False}, window=True)["current_plan"]["id"], "p")
+        self.assertIsNone(st.set_options({"show_plan": False}, window=True).get("current_plan"))
+        self.assertIsNone(st.set_options({"show_tools": True}, window=True).get("current_plan"))
 
     def test_protected_code_with_quotes_and_tabs(self):
         for sample in ["- ```js\n  let private = 1;\n  ```", "> ```js\n> let private = 1;\n> ```",
