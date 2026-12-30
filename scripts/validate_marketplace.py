@@ -94,32 +94,23 @@ def main() -> None:
         check_reserved(f"i18n.json[{code}]", f"{entry.get('displayName','')} {entry.get('description','')}")
 
     # 4. 运行 MCP tools/list 检查所有工具可见性与保留词
-    proc = subprocess.Popen(
-        [sys.executable, str(PLUGIN / "server.py")],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
     try:
-        assert proc.stdin and proc.stdout
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n")
-        proc.stdin.flush()
-        reply = json.loads(proc.stdout.readline())
-        tools = reply["result"]["tools"]
-        if not tools:
-            fail("tools/list 返回为空")
-        for t in tools:
-            vis = t.get("_meta", {}).get("ui", {}).get("visibility")
-            if vis != ["app"]:
-                fail(f"工具 {t.get('name')} 预期仅对页面可见 visibility=['app']，实际 {vis}")
-            check_reserved(f"tool {t.get('name')}", json.dumps(t, ensure_ascii=False))
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        proc = subprocess.run(
+            [sys.executable, "-B", str(PLUGIN / "server.py")],
+            input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
+            text=True, capture_output=True, timeout=8, check=True,
+        )
+        reply = json.loads(proc.stdout)
+    except (ValueError, subprocess.SubprocessError):
+        fail("MCP 工具列表超时或响应无效")
+    tools = reply["result"]["tools"]
+    if not tools:
+        fail("tools/list 返回为空")
+    for t in tools:
+        vis = t.get("_meta", {}).get("ui", {}).get("visibility")
+        if vis != ["app"]:
+            fail(f"工具 {t.get('name')} 预期仅对页面可见 visibility=['app']，实际 {vis}")
+        check_reserved(f"tool {t.get('name')}", json.dumps(t, ensure_ascii=False))
 
     # 5. 隐私与硬编码本机用户路径检查
     home_pat = re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+/")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,11 @@ SENSITIVE = re.compile(
 )
 
 
+CONFIG_VALUE = re.compile(
+    rb"""(?im)(?:^|[\s,{])["']?(?:[\w-]*[_-])?(?:password|api[_-]?key|secret|token)["']?\s*[:=]\s*["']?[^\s"'{}\[\],#$]+"""
+)
+
+
 def extract_template_markdown(path: Path) -> bytes:
     """
     若传入的是本仓库的 docs/claude-md-template.md 文档，自动提取其中的 ```markdown 代码块；
@@ -43,12 +49,15 @@ def extract_template_markdown(path: Path) -> bytes:
 
 
 def collect(source: Path, claude_md: Path) -> dict[str, tuple[str, int]]:
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError("同步源目录不存在或为链接")
     files: dict[str, tuple[str, int]] = {}
 
     def add_bytes(data: bytes, name: str, mode: int = 0o600) -> None:
         if len(data) > 8_000_000:
             raise ValueError("文件过大 " + name)
-        if b"\x00" in data or SENSITIVE.search(data):
+        config = Path(name).suffix.lower() in (".json", ".yaml", ".yml", ".toml")
+        if b"\x00" in data or SENSITIVE.search(data) or (config and CONFIG_VALUE.search(data)):
             raise ValueError("发现二进制或疑似凭据，已停止 " + name)
         files[name] = (base64.b64encode(data).decode(), mode)
 
@@ -60,11 +69,14 @@ def collect(source: Path, claude_md: Path) -> dict[str, tuple[str, int]]:
 
     if claude_md.is_symlink() or not claude_md.is_file():
         raise ValueError("CLAUDE.md 源文件缺失或是链接: " + str(claude_md))
-    add_bytes(extract_template_markdown(claude_md), "CLAUDE.md", 0o600)
+    template = extract_template_markdown(claude_md)
+    add_bytes(template, "CLAUDE.md", 0o600)
 
     agents_md = source / "AGENTS.md"
     if agents_md.exists():
         add_file(agents_md, "AGENTS.md")
+    elif re.search(rb"@(?:\./)?AGENTS\.md\b", template):
+        raise ValueError("规则模板引用的 AGENTS.md 不存在")
 
     skills = source / "skills"
     if skills.exists():
@@ -91,19 +103,24 @@ def collect(source: Path, claude_md: Path) -> dict[str, tuple[str, int]]:
                     raise ValueError("拒绝同步敏感文件 " + str(rel))
                 add_file(path, str(rel))
 
-    if not files:
+    if len(files) == 1:
         raise ValueError("未找到可同步的文件")
     return files
 
 
 def payload(files: dict[str, tuple[str, int]], apply: bool) -> bytes:
+    # 预览和执行使用同一份文件清单，预览只跨边界传递摘要。
+    transmitted = files if apply else {
+        name: ("sha256:" + hashlib.sha256(base64.b64decode(data)).hexdigest(), mode)
+        for name, (data, mode) in files.items()
+    }
     return base64.b64encode(
-        gzip.compress(json.dumps(dict(files=files, apply=apply)).encode("utf-8"), compresslevel=3)
+        gzip.compress(json.dumps(dict(files=transmitted, apply=apply)).encode("utf-8"), compresslevel=3)
     )
 
 
 def find_cage_bin() -> str:
-    found = shutil.which("claude-cage") or shutil.which("cage")
+    found = shutil.which("claude-cage")
     if found:
         return found
     if Path("/usr/bin/claude-cage").is_file():
@@ -145,12 +162,24 @@ def main() -> int:
     files = collect(ns.source.expanduser(), ns.claude_md.expanduser())
     cage_bin = find_cage_bin()
 
-    status = call(cage_bin, ["status"])
-    if status.returncode or "Cage 环境已就绪".encode("utf-8") not in status.stdout + status.stderr:
-        raise ValueError("Cage 尚未就绪，请先启动环境")
-
+    identity = call(cage_bin, ["--help"])
+    if identity.returncode or b"Claude Cage" not in identity.stdout + identity.stderr:
+        raise ValueError("无法确认 claude-cage 命令身份")
+    # 用只读执行结果确认就绪，避免依赖本地化的 status 描述。
     receiver = (BASE / "receiver.py").read_text(encoding="utf-8")
-    run = call(cage_bin, ["run", "python3", "-IB", "-c", receiver], input=payload(files, apply))
+
+    def send(write: bool):
+        return call(cage_bin, ["run", "python3", "-IB", "-c", receiver], input=payload(files, write))
+
+    run = send(False)
+    if apply and not run.returncode:
+        preview = [json.loads(line.split(b"=", 1)[1]) for line in run.stdout.splitlines()
+                   if line.startswith(b"CAGE_SYNC_RESULT=")]
+        if len(preview) != 1:
+            raise ValueError("同步预检未收到有效响应")
+        if not preview[0]["conflicts"] or preview[0].get("interrupted"):
+            print("同步范围", preview[0]["files"], "个文件，预计变更", preview[0]["changes"], flush=True)
+            run = send(True)
     results = [l.split(b"=", 1)[1] for l in run.stdout.splitlines() if l.startswith(b"CAGE_SYNC_RESULT=")]
     if run.returncode or len(results) != 1:
         msg = next(
@@ -165,6 +194,9 @@ def main() -> int:
 
     result = json.loads(results[0])
     print("技能数", result["skills"], "文件数", result["files"], "已更新" if result["applied"] else "待更新", result["changes"])
+    if result.get("interrupted"):
+        print("上次同步中断。下次 apply 将校验并恢复，再执行同步。")
+        return 2
     if result["backup"]:
         print("更新前备份 ~/" + result["backup"])
     if result["retained"]:

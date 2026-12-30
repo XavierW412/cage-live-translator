@@ -58,11 +58,51 @@ def write(path: Path, entry: tuple[bytes, int] | None) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def recover(home: Path, journal: Path, manifest: Path) -> None:
+    # 仅恢复仍保持本次写入内容的文件，避免覆盖中断后的手工修改。
+    txn = json.loads(journal.read_bytes())
+    backup = journal.parent / txn["backup"]
+    if backup.parent != journal.parent or not backup.name.startswith("before-"):
+        raise ValueError("恢复目录无效")
+    check_path(home, backup / "manifest.json")
+    current = read(manifest)
+    if signature(current) == txn["after"] and txn["after"] != txn["prior"]:
+        journal.unlink()
+        return
+    if signature(current) != txn["prior"]:
+        raise ValueError("中断后清单发生变化，请检查备份")
+    # 所有备份验证完后再恢复，避免把缺少备份误判为首次创建。
+    originals = txn.get("originals")
+    if not isinstance(originals, dict) or originals.keys() != txn["files"].keys():
+        raise ValueError("旧事务缺少原文件校验信息，请保留现场并人工核对备份")
+    restore = []
+    for name, expected in txn["files"].items():
+        path, saved = home / ".claude" / name, backup / "files" / name
+        check_path(home / ".claude", path)
+        check_path(home, path)
+        check_path(backup / "files", saved)
+        check_path(home, saved)
+        old = read(saved)
+        if signature(old) != originals[name]:
+            raise ValueError("备份缺失或校验失败 " + name)
+        restore.append((path, expected, old))
+    for path, expected, old in restore:
+        check_path(home / ".claude", path)
+        check_path(home, path)
+        if signature(read(path)) == expected:
+            write(path, old)
+    journal.unlink()
+
+
 def sync(home: Path, bundle: dict[str, list], apply: bool) -> dict:
     root = home / ".claude"
     state = home / ".local/state/cage-sync"
     manifest = state / "manifest.json"
     check_path(home, manifest)
+    journal = state / "pending.json"
+    check_path(home, journal)
+    if apply and journal.exists():
+        recover(home, journal, manifest)
     prior = read(manifest)
     old = json.loads(prior[0]) if prior else {}
     new, changes, conflicts = {}, {}, []
@@ -74,12 +114,13 @@ def sync(home: Path, bundle: dict[str, list], apply: bool) -> dict:
             raise ValueError("拒绝非同步范围的路径")
         path = root / name
         check_path(home, path)
-        content = base64.b64decode(encoded, validate=True), mode
+        preview = not apply and encoded.startswith("sha256:")
+        content = None if preview else (base64.b64decode(encoded, validate=True), mode)
         if mode not in (0o600, 0o700):
             raise ValueError("文件模式错误")
         before = read(path)
-        new[name] = signature(content)
-        if before == content:
+        new[name] = [encoded[7:], mode] if preview else signature(content)
+        if signature(before) == new[name]:
             continue
         # 初次允许接管空入口，不覆盖已有手工内容。
         empty = name in ("CLAUDE.md", "AGENTS.md") and before is not None and not before[0] and name not in old
@@ -95,6 +136,7 @@ def sync(home: Path, bundle: dict[str, list], apply: bool) -> dict:
         changes=len(changes),
         conflicts=conflicts,
         retained=removed,
+        interrupted=journal.exists(),
         verified=False,
         backup=None,
         applied=False,
@@ -117,7 +159,11 @@ def sync(home: Path, bundle: dict[str, list], apply: bool) -> dict:
     if prior:
         write(backup / "manifest.json", prior)
     result["backup"] = str(backup.relative_to(home))
-    updated = []
+    final = (json.dumps(old | new, sort_keys=True).encode(), 0o600)
+    txn = {"prior": signature(prior), "after": signature(final), "backup": backup.name,
+           "originals": {name: signature(entry[0]) for name, entry in changes.items()},
+           "files": {name: new[name] for name in changes}}
+    write(journal, (json.dumps(txn).encode(), 0o600))
     try:
         for name, (before, content) in changes.items():
             path = root / name
@@ -125,16 +171,14 @@ def sync(home: Path, bundle: dict[str, list], apply: bool) -> dict:
             if read(path) != before:
                 raise ValueError("同步期间文件被修改 " + name)
             write(path, content)
-            updated.append(name)
         for name, sig in new.items():
             if signature(read(root / name)) != sig:
                 raise ValueError("写入校验失败 " + name)
-        write(manifest, (json.dumps(old | new, sort_keys=True).encode(), 0o600))
+        write(manifest, final)
+        journal.unlink()
         result.update(applied=True, verified=True)
     except Exception:
-        for name in reversed(updated):
-            if read(root / name) == changes[name][1]:
-                write(root / name, changes[name][0])
+        recover(home, journal, manifest)
         raise
     return result
 

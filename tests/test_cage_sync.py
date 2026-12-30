@@ -93,5 +93,76 @@ class CageSyncTests(unittest.TestCase):
         self.assertEqual(self.apply()["changes"], 0)
 
 
+    def test_status_contains_only_digests(self):
+        import base64, gzip, json
+        msg = json.loads(gzip.decompress(base64.b64decode(cage_sync.payload(self.bundle, False))))
+        self.assertNotIn("YQ==", str(msg))
+        self.assertEqual(receiver.sync(self.home, msg["files"], False)["changes"], 2)
+        self.apply()
+        self.assertTrue(receiver.sync(self.home, msg["files"], False)["verified"])
+
+    def test_missing_source_and_settings(self):
+        src = self.home / "rules"
+        with self.assertRaises(ValueError):
+            cage_sync.collect(src, cage_sync.DEFAULT_CLAUDE_MD)
+        (src / "skills/demo").mkdir(parents=True)
+        (src / "skills/demo/SKILL.md").write_text("demo")
+        with self.assertRaises(ValueError):
+            cage_sync.collect(src, cage_sync.DEFAULT_CLAUDE_MD)
+        (src / "AGENTS.md").write_text("demo")
+        for text in ['{"nested":{"api_key":"dummy-value"}}', "access_token: fake-example", "password = 'abcde'"]:
+            (src / "skills/demo/config.json").write_text(text)
+            with self.assertRaises(ValueError):
+                cage_sync.collect(src, cage_sync.DEFAULT_CLAUDE_MD)
+
+    def test_interrupted_apply_recovers(self):
+        original = receiver.write
+        def stop(path, data):
+            original(path, data)
+            if path == self.entry:
+                raise SystemExit()
+        with patch("receiver.write", stop), self.assertRaises(SystemExit):
+            self.apply()
+        self.assertTrue(self.apply()["verified"])
+        self.assertFalse((self.state / "pending.json").exists())
+
+    def test_damaged_backup_never_removes_updated_entry(self):
+        import json
+
+        original = receiver.write
+        def stop(path, entry):
+            original(path, entry)
+            if path == self.entry:
+                raise SystemExit()
+
+        with patch("receiver.write", stop), self.assertRaises(SystemExit):
+            self.apply()
+        journal = self.state / "pending.json"
+        txn = json.loads(journal.read_bytes())
+        saved = self.state / txn["backup"] / "files" / "CLAUDE.md"
+        saved.unlink()
+        for entry in (None, b"damaged"):
+            if entry:
+                saved.write_bytes(entry)
+            with self.assertRaisesRegex(ValueError, "备份"):
+                self.apply()
+            self.assertTrue(journal.exists())
+            self.assertEqual(self.entry.read_bytes(), b"a")
+
+    def test_installer_copy_failure_preserves_previous(self):
+        import os, subprocess
+        root = self.home / "plugins"
+        previous = root / "live-translator"
+        previous.mkdir(parents=True)
+        (previous / "old").write_text("old")
+        fake = self.home / "cp"
+        fake.write_text("#!/bin/sh\nexit 1\n")
+        fake.chmod(0o700)
+        env = dict(os.environ, CAGE_PLUGINS_DIR=str(root), PATH=str(self.home)+":"+os.environ["PATH"])
+        proc = subprocess.run(["sh", str(SYNC_DIR.parent / "install-local.sh")], env=env, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual((previous / "old").read_text(), "old")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,8 +33,8 @@
 > 说明：将宿主机 `AGENTS.md` 与 `Skills` 同步进 Cage **不是** Cage 内置功能，需要通过单向同步脚本完成。
 
 本仓库在 [`scripts/cage-sync/`](../scripts/cage-sync/) 提供了完整可用的同步工具，包含以下安全机制：
-- **默认只读预检**：执行 `status` 仅核对差异，显式执行 `apply` 才写入；
-- **更新前自动备份**：每次写入前将将被覆盖的旧文件备份到 `~/.local/state/cage-sync/before-*`；
+- **默认只读预检**：执行 `status` 仅向环境传递相对路径、SHA-256 和权限。显式执行 `apply` 预检后才传正文并写入；
+- **更新前自动备份**：每次写入前将被覆盖的旧文件备份到 `~/.local/state/cage-sync/before-*`；
 - **防冲突保护**：通过 `manifest.json` 记录 SHA-256 与权限，如果文件在环境内被手工修改过，同步会自动中止并列出冲突文件，绝不盲目覆盖；
 - **零软链与敏感词拦截**：拒绝同步软链接、二进制文件、疑似私密文件（`credentials.*` / `secrets.*` / `tokens.*` 等）以及正文中的疑似私钥/API Key；
 - **失败自动回滚**：写入或校验阶段异常时自动恢复变更前状态；
@@ -59,7 +59,8 @@ python3 scripts/cage-sync/cage_sync.py apply \
   --claude-md path/to/my-claude.md
 ```
 
-4. 以后每次在宿主机更新了 `~/.agents/AGENTS.md` 或增改了 `~/.agents/skills/`，重跑一次 `apply` 即可单向同步。
+4. 来源目录必须存在且不能是软链接。模板引用的 AGENTS.md 必须存在。同步仅使用 claude-cage 命令，配置文件和目录名的敏感信息检测不能替代人工检查。若意外中断，status 会提示，下一次 apply 将核对事务清单和备份，只恢复仍匹配中断写入内容的文件，再进行冲突检查。
+5. 以后每次在宿主机更新了 `~/.agents/AGENTS.md` 或增改了 `~/.agents/skills/`，重跑一次 `apply` 即可单向同步。
 
 ---
 
@@ -101,3 +102,7 @@ python3 scripts/cage-sync/cage_sync.py apply \
 ```bash
 python3 -B -m unittest tests/test_cage_sync.py -v
 ```
+
+### 中断恢复与版本升级
+
+升级同步工具前，先用原版本执行 status，检查是否存在中断事务。新版在恢复前会核验旧文件的内容摘要和权限。如果提示备份丢失、损坏或旧事务缺少校验信息，请先保留 pending.json、相关 before-* 目录、清单以及目标文件副本，再人工对照。校验失败会停止恢复。请勿把缺失的备份当空文件重建。
